@@ -21,7 +21,8 @@ answers or edits it, and forgets everything before the next call.
 ## How it works
 
 - Each agent has one cache per API: a free-form text file in that agent's
-  own words, at `cache\<agent>\<api>.md`.
+  own words, at `cache\<project>\<agent>\<api>.md`. Agents that pass no
+  `project` share the folder `cache\_default\`.
 - Every `cache_query`, `cache_insert`, `cache_upsert` or `cache_delete` starts
   a fresh Claude call that sees, in this fixed order:
   1. `system-prompt.md` (your standing instructions)
@@ -125,7 +126,7 @@ server.
 
 | Tool | What it does |
 | --- | --- |
-| `cache_guide` | Explains the cache to an agent. With `agent`, also shows its caches and migration status. Agents should call this first. |
+| `cache_guide` | Explains the cache to an agent. With `agent` (and `project`), also shows its caches and migration status. Agents should call this first. |
 | `cache_query` | Look something up in an agent's cache for an API. |
 | `cache_insert` | Record new knowledge. Duplicates are reported; contradictions are refused (use upsert). |
 | `cache_upsert` | Correct or add knowledge. Rewrites what a discovery contradicts. |
@@ -137,10 +138,14 @@ server.
 | `ask_claude` | One stateless prompt to Claude, not tied to a cache. |
 
 Every call names the agent (`agent`, a stable unique name such as `scout`)
-and, for cache calls, the API (`api`, such as `blender`). Names use 1-64
-lowercase letters, digits, `.`, `_` or `-`. An agent can only change its own
-caches. When an agent connects, the server also sends it short instructions
-to prefer this cache over its own and to migrate.
+and, for cache calls, the API (`api`, such as `blender`). Agents that work
+in a project also pass `project` in every call. Each project has its own
+agents, so two projects can both have an agent called `reviewer` without
+sharing its caches. Names use 1-64 letters, digits, `.`, `_` or `-`, and are
+stored in lowercase, so `MyGame` and `mygame` are the same project. An agent
+can only change its own caches. When an agent connects, the server also
+sends it short instructions to prefer this cache over its own and to
+migrate.
 
 ## Migrating an agent's existing cache
 
@@ -158,6 +163,29 @@ one. At most it calls `vault_store` with just a `location`, to record where
 the original went and mark the migration complete. Only an agent with no
 vault of its own sends the content, and this server keeps a write-once copy.
 That way an existing agent never switches to a new vault by accident.
+
+## Moving caches into projects
+
+Before the `project` argument existed, caches were kept at
+`cache\<agent>\<api>.md`. The first time the server starts with projects, it
+moves every such folder into `cache\_default\` and writes the marker file
+`cache\layout-projects`, so this happens only once. Agents that pass no
+project keep finding their caches there.
+
+To move agents into a project, create `cache\project-map.txt` with one
+`agent = project` line per agent:
+
+```
+# agent = project
+scout = mygame
+reviewer = mygame
+```
+
+On every start, the server moves each listed agent from `cache\_default\`
+into its project, unless that project already has an agent with the same
+name. The debug window's log shows each move. Lines whose agent was already
+moved do nothing, so the file can stay. Like the rest of `cache\`, it is
+ignored by git.
 
 ## Debug window
 
@@ -204,12 +232,14 @@ memory while the window is closed and show up again when it reopens. With
 | Path | What it is |
 | --- | --- |
 | `mcp-server.bat` | Launcher. This is what the MCP client runs. |
-| `mcp-server.ps1` | The server and its debug page. |
+| `mcp-server.ps1` | The server. |
+| `lib\webview.html` | The debug page, served by the server while the debug window is open. |
 | `.env.example` | Settings template. Copy it to `.env`. |
 | `system-prompt.md` | Standing instructions sent first on every call. |
 | `context\` | Extra reference files, sent after the system prompt. Empty and binary files are skipped. |
-| `cache\<agent>\<api>.md` | The caches, plain text. Created at runtime; you can read or edit them by hand. |
-| `cache\<agent>\_vault\` | Fallback vault for agents that have no vault of their own. |
+| `cache\<project>\<agent>\<api>.md` | The caches, plain text. Created at runtime; you can read or edit them by hand. Agents without a project use `cache\_default\`. |
+| `cache\<project>\<agent>\_vault\` | Fallback vault for agents that have no vault of their own. |
+| `cache\project-map.txt` | Optional: moves agents into projects. See [Moving caches into projects](#moving-caches-into-projects). |
 | `history.jsonl` | Log of every Claude call, shown on the debug page. Created at runtime. |
 | `primary.lock` | Held by the copy of the server that serves every client. Created at runtime; ignored by git. |
 

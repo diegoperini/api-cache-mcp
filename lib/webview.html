@@ -1,0 +1,619 @@
+<!doctype html>
+<!--
+  api-cache debug page. The server (mcp-server.ps1) serves this file on
+  http://localhost:<port>/ while the debug window is open, after replacing
+  __TOKEN__ with a per-launch token that every /api/ request must send.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>api-cache debugger</title>
+<style>
+  /* Colors, light and dark. */
+  :root {
+    --bg: #f6f5f2;
+    --panel: #ffffff;
+    --text: #1f1e1c;
+    --muted: #75726b;
+    --line: #e3e0d9;
+    --prompt-bg: #ece9e2;
+    --reply-bg: #ffffff;
+    --accent: #c2603a;
+    --accent-text: #ffffff;
+    --err-bg: #fbe9e6;
+    --err-text: #9c2f1c;
+    --ok: #2f8a4c;
+    --bad: #b8402a;
+    --code-bg: #f1efea;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1b1a18;
+      --panel: #242320;
+      --text: #ece9e3;
+      --muted: #9d998f;
+      --line: #36342f;
+      --prompt-bg: #302e2a;
+      --reply-bg: #242320;
+      --accent: #e07a52;
+      --accent-text: #1b1a18;
+      --err-bg: #3a221c;
+      --err-text: #f2a593;
+      --ok: #5cc27d;
+      --bad: #e8735a;
+      --code-bg: #1f1e1b;
+    }
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+
+  /* Full-height column: header / scrolling history / pinned dock. */
+  body {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  header {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+  }
+
+  #scroller {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .dock {
+    flex: none;
+    background: var(--panel);
+    border-top: 1px solid var(--line);
+  }
+
+  /* Header: title, model and system context pills, server status. */
+  header h1 {
+    font-size: 15px;
+    margin: 0;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .pill {
+    font: 12px/1 ui-monospace, Consolas, monospace;
+    padding: 4px 8px;
+    border-radius: 999px;
+    background: var(--prompt-bg);
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .status {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex: none;
+  }
+
+  .dot.ok {
+    background: var(--ok);
+  }
+
+  .dot.bad {
+    background: var(--bad);
+  }
+
+  /* History: one entry per Claude call. */
+  main {
+    max-width: 860px;
+    margin: 0 auto;
+    padding: 16px 16px 8px;
+  }
+
+  .empty {
+    color: var(--muted);
+    text-align: center;
+    padding: 48px 16px;
+  }
+
+  .entry {
+    margin: 0 0 22px;
+  }
+
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+
+  .meta .src {
+    font-weight: 600;
+  }
+
+  .meta .src.web {
+    color: var(--accent);
+  }
+
+  .meta .tool {
+    font: 11px/1.6 ui-monospace, Consolas, monospace;
+    padding: 0 6px;
+    border-radius: 6px;
+    background: var(--prompt-bg);
+  }
+
+  .bubble {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+  }
+
+  .bubble.prompt {
+    background: var(--prompt-bg);
+    margin-left: 48px;
+    border-color: transparent;
+  }
+
+  .bubble.reply {
+    background: var(--reply-bg);
+    margin-top: 8px;
+    margin-right: 48px;
+  }
+
+  .bubble.error {
+    background: var(--err-bg);
+    color: var(--err-text);
+    margin-top: 8px;
+    margin-right: 48px;
+    border-color: transparent;
+  }
+
+  .bubble.waiting {
+    color: var(--muted);
+    font-style: italic;
+  }
+
+  details {
+    margin-top: 6px;
+    margin-right: 48px;
+    font-size: 12px;
+  }
+
+  summary {
+    cursor: pointer;
+    color: var(--muted);
+  }
+
+  pre {
+    margin: 6px 0 0;
+    padding: 8px 10px;
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow-x: auto;
+    font: 12px/1.45 ui-monospace, Consolas, monospace;
+  }
+
+  .label {
+    margin-top: 8px;
+    color: var(--muted);
+  }
+
+  /* Debug log: three lines tall, always visible, newest line always shown. */
+  .log {
+    height: calc(3 * 18px + 8px);
+    overflow-y: auto;
+    padding: 4px 16px;
+    background: var(--code-bg);
+    border-bottom: 1px solid var(--line);
+    font: 12px/18px ui-monospace, Consolas, monospace;
+    color: var(--muted);
+  }
+
+  .logline {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .logline .t {
+    margin-right: 8px;
+    opacity: .8;
+  }
+
+  .logline:last-child {
+    color: var(--text);
+  }
+
+  .logline.warn,
+  .logline.warn:last-child {
+    color: var(--accent);
+  }
+
+  .logline.error,
+  .logline.error:last-child {
+    color: var(--bad);
+  }
+
+  /* Composer: send a prompt through ask_claude. */
+  .composer {
+    max-width: 860px;
+    margin: 0 auto;
+    padding: 10px 16px 4px;
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+  }
+
+  textarea {
+    flex: 1;
+    height: 64px;
+    resize: none;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+  }
+
+  textarea:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+  }
+
+  button {
+    padding: 0 18px;
+    border: 0;
+    border-radius: 10px;
+    background: var(--accent);
+    color: var(--accent-text);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  button:disabled {
+    opacity: .5;
+    cursor: default;
+  }
+
+  .hint {
+    max-width: 860px;
+    margin: 0 auto;
+    padding: 0 16px 8px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  /* Narrow windows. */
+  @media (max-width: 560px) {
+    .bubble.prompt {
+      margin-left: 16px;
+    }
+
+    .bubble.reply,
+    .bubble.error,
+    details {
+      margin-right: 0;
+    }
+
+    header h1 {
+      font-size: 14px;
+    }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>api-cache debugger</h1>
+  <span class="pill" id="model">model: ?</span>
+  <span class="pill" id="sys" title="system-prompt.md + files in context\, sent before every prompt">system: ?</span>
+  <span class="status"><span class="dot" id="dot"></span><span id="status">connecting</span></span>
+</header>
+
+<div id="scroller">
+  <main id="log">
+    <div class="empty" id="empty">No prompts yet. Send one below, or call <code>ask_claude</code> from your MCP client.</div>
+  </main>
+</div>
+
+<div class="dock">
+  <div class="log" id="loglines" aria-label="Server log" aria-live="polite"></div>
+  <form id="form">
+    <div class="composer">
+      <textarea id="prompt" placeholder="Send one prompt through the ask_claude tool"></textarea>
+      <button id="send" type="submit">Send</button>
+    </div>
+    <div class="hint">Enter to send, Shift+Enter for a new line. Each prompt is independent; Claude doesn't see earlier ones.</div>
+  </form>
+</div>
+
+<script>
+const TOKEN = "__TOKEN__";
+
+const scroller     = document.getElementById('scroller');
+const historyList  = document.getElementById('log');
+const emptyNote    = document.getElementById('empty');
+const form         = document.getElementById('form');
+const promptInput  = document.getElementById('prompt');
+const sendButton   = document.getElementById('send');
+const logLines     = document.getElementById('loglines');
+
+let lastEntryId = 0;
+let lastLogId   = 0;
+let polling     = false;
+
+// --- Helpers ---
+
+// Calls the server's API with the page's token. Throws on an HTTP error.
+async function callApi(path, options = {}) {
+  options.headers = Object.assign({ 'X-Debug-Token': TOKEN }, options.headers || {});
+
+  const response = await fetch(path, options);
+  if (!response.ok) {
+    const error = new Error('HTTP ' + response.status);
+    error.status = response.status;
+    throw error;
+  }
+
+  return response.json();
+}
+
+function makeElement(tag, className, text) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text != null) element.textContent = text;
+  return element;
+}
+
+// Indented JSON, or the raw text if it isn't JSON.
+function formatJson(raw) {
+  if (!raw) return '(none)';
+
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+function isNearBottom() {
+  return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+}
+
+function scrollToBottom() {
+  scroller.scrollTop = scroller.scrollHeight;
+}
+
+// --- Server log: always jump to the newest line when one arrives ---
+
+function addLogs(logs) {
+  let added = false;
+
+  for (const log of logs) {
+    if (log.id <= lastLogId) continue;
+
+    const time = new Date(log.time);
+    const row  = makeElement('div', 'logline ' + (log.level || 'info'));
+    row.append(makeElement('span', 't', isNaN(time) ? '' : time.toLocaleTimeString()), document.createTextNode(log.text));
+    row.title = log.text;
+
+    logLines.append(row);
+    lastLogId = log.id;
+    added = true;
+  }
+
+  while (logLines.childElementCount > 500) {
+    logLines.firstElementChild.remove();
+  }
+
+  if (added) logLines.scrollTop = logLines.scrollHeight;
+}
+
+// --- History: one article per Claude call ---
+
+function renderEntry(entry) {
+  const article = makeElement('article', 'entry');
+
+  // Meta line: id, time, source, tool, model, timing, tokens.
+  const meta = makeElement('div', 'meta');
+  const time = new Date(entry.time);
+  const fromPage = entry.source === 'web';
+
+  meta.append(makeElement('span', null, '#' + entry.id));
+  meta.append(makeElement('span', null, isNaN(time) ? entry.time : time.toLocaleString()));
+  meta.append(makeElement('span', 'src ' + (fromPage ? 'web' : 'mcp'), fromPage ? 'from this page' : 'from MCP client'));
+
+  if (entry.tool) meta.append(makeElement('span', 'tool', entry.tool));
+  if (entry.model) meta.append(makeElement('span', null, entry.model));
+  if (entry.duration_ms != null) meta.append(makeElement('span', null, (entry.duration_ms / 1000).toFixed(1) + ' s'));
+  if (entry.input_tokens != null) meta.append(makeElement('span', null, entry.input_tokens + ' in / ' + entry.output_tokens + ' out tokens'));
+  if (entry.system_chars) meta.append(makeElement('span', null, 'system ' + entry.system_chars.toLocaleString() + ' chars'));
+  if (entry.cache_read_tokens != null || entry.cache_write_tokens != null) {
+    meta.append(makeElement('span', null, 'cache ' + (entry.cache_read_tokens || 0) + ' read / ' + (entry.cache_write_tokens || 0) + ' written'));
+  }
+
+  article.append(meta, makeElement('div', 'bubble prompt', entry.prompt || '(empty)'));
+
+  // The reply, or the error.
+  if (entry.error) {
+    article.append(makeElement('div', 'bubble error', entry.error));
+  } else {
+    let text = entry.response || '';
+    if (entry.stop_reason === 'max_tokens') text += '\n\n[cut off at the max_tokens limit]';
+    article.append(makeElement('div', 'bubble reply', text));
+  }
+
+  // The raw JSON-RPC messages, folded.
+  const details = makeElement('details');
+  details.append(makeElement('summary', null, 'Raw JSON-RPC'));
+  details.append(makeElement('div', 'label', 'Request'), makeElement('pre', null, formatJson(entry.rpc_request)));
+  details.append(makeElement('div', 'label', 'Response'), makeElement('pre', null, formatJson(entry.rpc_response)));
+  article.append(details);
+
+  return article;
+}
+
+function addEntries(entries) {
+  const stickToBottom = isNearBottom();
+  let added = false;
+
+  for (const entry of entries) {
+    if (entry.id <= lastEntryId) continue;
+
+    historyList.append(renderEntry(entry));
+    lastEntryId = entry.id;
+    added = true;
+  }
+
+  emptyNote.style.display = lastEntryId ? 'none' : '';
+  if (stickToBottom && added) scrollToBottom();
+}
+
+// --- Polling the server every second ---
+
+function setStatus(ok, model, text) {
+  document.getElementById('dot').className = 'dot ' + (ok ? 'ok' : 'bad');
+  document.getElementById('status').textContent = text || (ok ? 'server running' : 'server not reachable');
+  if (model) document.getElementById('model').textContent = 'model: ' + model;
+}
+
+function describeSystemContext(chars, files) {
+  if (!chars) return 'no system context';
+
+  let text = 'system: ' + chars.toLocaleString() + ' chars';
+  if (files) text += ', ' + files + ' file' + (files > 1 ? 's' : '');
+  return text;
+}
+
+async function poll() {
+  if (polling) return;
+  polling = true;
+
+  try {
+    const data = await callApi('/api/history?since=' + lastEntryId + '&logSince=' + lastLogId);
+
+    setStatus(true, data.model);
+    document.getElementById('sys').textContent = describeSystemContext(data.systemChars, data.systemFiles);
+
+    addLogs(data.logs || []);
+    addEntries(data.entries || []);
+  } catch (error) {
+    // 403 = another server instance now owns this port (it opened its own window).
+    // No answer = the page was released or the server stopped.
+    const why = error.status === 403
+      ? 'another server owns this port - use its window'
+      : 'page closed - ask an agent to call debug_open_webview';
+    setStatus(false, null, why);
+  } finally {
+    polling = false;
+  }
+}
+
+// --- Sending a prompt ---
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+
+  const prompt = promptInput.value;
+  if (!prompt.trim()) return;
+
+  sendButton.disabled = true;
+  promptInput.value = '';
+
+  // Show the prompt at once, with a placeholder reply.
+  const pending = makeElement('article', 'entry');
+  pending.append(
+    makeElement('div', 'meta', 'sending...'),
+    makeElement('div', 'bubble prompt', prompt),
+    makeElement('div', 'bubble reply waiting', 'Waiting for Claude...'));
+
+  historyList.append(pending);
+  emptyNote.style.display = 'none';
+  scrollToBottom();
+
+  try {
+    await callApi('/api/ask', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt }),
+    });
+
+    // The real entry arrives with the next poll.
+    pending.remove();
+    await poll();
+    scrollToBottom();
+  } catch (error) {
+    const waiting = pending.querySelector('.waiting');
+    waiting.className = 'bubble error';
+    waiting.textContent = 'Could not reach the server: ' + error.message;
+
+    if (!promptInput.value) promptInput.value = prompt;   // give the prompt back so it isn't lost
+  } finally {
+    sendButton.disabled = false;
+    promptInput.focus();
+  }
+});
+
+promptInput.addEventListener('keydown', (event) => {
+  // Enter sends; Shift+Enter falls through to the default (new line).
+  // isComposing skips Enter presses that confirm IME input.
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    if (!sendButton.disabled) form.requestSubmit();
+  }
+});
+
+// --- Page lifetime ---
+
+// Tell the server the page is going away, so it can release its port.
+// A reload also fires this; the server waits a few seconds for the page to come back.
+// sendBeacon can't set headers, so the token travels in the query string.
+addEventListener('pagehide', () => {
+  navigator.sendBeacon('/api/bye?token=' + TOKEN);
+});
+
+poll().then(scrollToBottom);
+setInterval(poll, 1000);
+promptInput.focus();
+</script>
+</body>
+</html>
