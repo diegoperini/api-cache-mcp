@@ -346,6 +346,7 @@
   <h1>api-cache debugger</h1>
   <span class="pill" id="model">model: ?</span>
   <span class="pill" id="sys" title="system-prompt.md + files in context\, sent before every prompt">system: ?</span>
+  <span class="pill" id="sessions" title="MCP sessions connected to this server">sessions: ?</span>
   <span class="status"><span class="dot" id="dot"></span><span id="status">connecting</span></span>
 </header>
 
@@ -460,7 +461,8 @@ function renderEntry(entry) {
 
   meta.append(makeElement('span', null, '#' + entry.id));
   meta.append(makeElement('span', null, isNaN(time) ? entry.time : time.toLocaleString()));
-  meta.append(makeElement('span', 'src ' + (fromPage ? 'web' : 'mcp'), fromPage ? 'from this page' : 'from MCP client'));
+  const sourceText = fromPage ? 'from this page' : 'from ' + (entry.client || 'MCP client');
+  meta.append(makeElement('span', 'src ' + (fromPage ? 'web' : 'mcp'), sourceText));
 
   if (entry.tool) meta.append(makeElement('span', 'tool', entry.tool));
   if (entry.model) meta.append(makeElement('span', null, entry.model));
@@ -524,6 +526,18 @@ function describeSystemContext(chars, files) {
   return text;
 }
 
+// "sessions: 2", with one line per session in the tooltip.
+function showSessions(sessions) {
+  const pill = document.getElementById('sessions');
+  pill.textContent = 'sessions: ' + sessions.length;
+
+  const lines = sessions.map((session) => {
+    const since = new Date(session.since);
+    return session.client + ' (' + session.via + ', since ' + (isNaN(since) ? session.since : since.toLocaleTimeString()) + ')';
+  });
+  pill.title = lines.length ? lines.join('\n') : 'No MCP session connected';
+}
+
 async function poll() {
   if (polling) return;
   polling = true;
@@ -533,6 +547,7 @@ async function poll() {
 
     setStatus(true, data.model);
     document.getElementById('sys').textContent = describeSystemContext(data.systemChars, data.systemFiles);
+    showSessions(data.sessions || []);
 
     addLogs(data.logs || []);
     addEntries(data.entries || []);

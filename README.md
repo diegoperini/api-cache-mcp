@@ -94,7 +94,13 @@ answers or edits it, and forgets everything before the next call.
    You should get one line of JSON back, and the debug window should open.
    Press Ctrl+C to stop it.
 
-## Connect it to Claude
+## Connect your harnesses
+
+One api-cache server serves every harness at once: Claude Desktop, Claude
+Code, Codex and any other MCP client can use it at the same time, each in a
+session of its own. Each harness starts its own copy of `mcp-server.bat`, and
+all copies share one server (see [Debug window](#debug-window)). Settings
+always come from the install folder's `.env`, whichever harness starts it.
 
 Replace `C:\Tools\api-cache-mcp` with your `<install-dir>`. In JSON, write
 each backslash twice.
@@ -119,8 +125,27 @@ refuses to launch `.bat` files directly.
 claude mcp add api-cache --scope user -- cmd /c C:\Tools\api-cache-mcp\mcp-server.bat
 ```
 
+**Codex** (CLI and IDE): add this to `~/.codex/config.toml`. In TOML strings,
+write each backslash twice:
+
+```toml
+[mcp_servers.api-cache]
+command = "cmd"
+args = ["/c", "C:\\Tools\\api-cache-mcp\\mcp-server.bat"]
+```
+
 **Other MCP clients:** run `cmd /c <install-dir>\mcp-server.bat` as a stdio
 server.
+
+**Slow calls.** A call that asks Claude runs in a worker thread, so it never
+holds up another harness. If it is still running after 45 seconds (Codex
+gives up on a tool call after 60), it answers with status `working` and a
+`job_id`, keeps running, and `cache_job_status` returns its result.
+
+**No per-harness state.** Every call names its own project and agent, so
+harnesses never change a selection for each other. Edits of one cache run
+one at a time; a `cache_import` that meets a running edit of the same cache
+answers `busy` at once instead of waiting.
 
 ## Tools
 
@@ -134,6 +159,7 @@ server.
 | `cache_load` | Raw text of a cache, for inspection. |
 | `cache_import` | Copy an existing cache in verbatim (migration). |
 | `vault_store` / `vault_read` | Fallback vault, write-once: records where an agent's original cache went, or keeps a copy. Tracks `migration_complete`. |
+| `cache_job_status` | Result of a call that answered `working` with a `job_id`. |
 | `debug_open_webview` | Open or focus the debug window. Never opens a second one. |
 | `ask_claude` | One stateless prompt to Claude, not tied to a cache. |
 
@@ -189,11 +215,12 @@ ignored by git.
 
 ## Debug window
 
-When the server starts, it opens a small Edge app window on
+When the server starts, it opens a maximized Edge app window on
 `http://localhost:8765/`. It shows:
 
-- every Claude call: the tool, the request, the answer or the edits, and the
-  tokens and cache use;
+- every Claude call: the harness that made it, the tool, the request, the
+  answer or the edits, and the tokens and cache use;
+- the connected sessions, one per harness (the "sessions" pill in the header);
 - a live server log;
 - an input box that sends a test prompt through `ask_claude` (Enter sends,
   Shift+Enter adds a new line).
@@ -210,6 +237,18 @@ The primary keeps running after the client that started it disconnects,
 while other clients are connected or the window is open. When nothing is
 left, it stops and closes the window. If you close the window by accident,
 ask any connected agent to call `debug_open_webview`.
+
+Nothing is left running unseen:
+
+- When a client leaves, the calls it was still waiting for are stopped.
+- When a newer `mcp-server.ps1` is put in the install folder, a primary
+  whose own client has already left stops within a few seconds, and a
+  connected copy takes over with the new code. A primary whose own client
+  is still connected logs that a newer build is waiting, and loads it when
+  that client restarts it.
+- The window's Edge processes are tied to the server through a Windows job
+  object, so they end with it, even after a crash or a forced kill. No
+  helper process runs.
 
 The port is only held while the window is open: the primary takes a port
 when the window opens and releases it when the window closes, so a closed

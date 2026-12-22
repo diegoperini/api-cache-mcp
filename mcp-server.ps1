@@ -20,6 +20,10 @@
     primary.lock and serves every MCP client; copies started later by other
     clients forward their traffic to it over a named pipe, open no window,
     and take over if the primary goes away.
+  - Several harnesses (Claude Desktop, Claude Code, Codex...) can use it at
+    once. Each connection is its own MCP session; calls that ask Claude run
+    in worker threads, so a slow call never blocks another session, and a
+    call still running after 45 s answers with a job id for cache_job_status.
 
   Launch through mcp-server.bat. RULE: stdout is reserved for protocol
   messages. Server messages go to the debug page's live log (Write-Log);
@@ -48,6 +52,8 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
+$script:ScriptPath     = $PSCommandPath
+$script:ScriptStamp    = [System.IO.File]::GetLastWriteTimeUtc($PSCommandPath)   # to notice a newer build on disk
 
 # The only thing that ever reaches the terminal: an unhandled, fatal error.
 trap {
@@ -478,6 +484,7 @@ function New-CallEntry([string]$Source, [string]$Tool, [string]$Prompt) {
         id                 = $script:NextId
         time               = (Get-Date).ToString('o')
         source             = $Source
+        client             = $script:CurrentClient
         tool               = $Tool
         model              = $null
         prompt             = $Prompt
@@ -536,6 +543,9 @@ function Complete-CallEntry($Entry, $Stopwatch) {
     $Entry.duration_ms = $Stopwatch.ElapsedMilliseconds
 
     $sourceName = 'MCP client'
+    if ($Entry.client) {
+        $sourceName = $Entry.client
+    }
     if ($Entry.source -eq 'web') {
         $sourceName = 'debug page'
     }
@@ -706,6 +716,17 @@ $script:Tools = @(
         }
     },
     @{
+        name        = 'cache_job_status'
+        description = 'Result of a call that was still running after 45 s. Such a call answers with status "working" and a job_id instead of its result; pass that job_id here until the result comes back. A result is kept until it is read once.'
+        inputSchema = @{
+            type       = 'object'
+            properties = @{
+                job_id = @{ type = 'string'; description = 'The job_id from the "working" answer' }
+            }
+            required   = @('job_id')
+        }
+    },
+    @{
         name        = 'debug_open_webview'
         description = 'Open the api-cache debug window for the user, or bring it to the front if it is already open. Idempotent: never opens a second window. Use when the user asks to (re)open or show the debug view.'
         inputSchema = @{
@@ -827,6 +848,11 @@ If you already keep your own cache (markdown notes, memory files, JSON...):
 5. From then on use only this tool for API knowledge. Stop updating the old
    cache; the original is a read-only backup.
 
+## Slow calls
+Calls that ask the cache agent answer within about 45 seconds. A call still
+running by then answers with status "working" and a job_id; it keeps running,
+and cache_job_status with that job_id returns its result once it is done.
+
 ## Lookup answers
 cache_query returns status, answer, quotes and sometimes guess. answer only
 uses what is in your cache. guess is at most one short paragraph from the
@@ -844,6 +870,7 @@ fact. Verify it, then record what turns out true with cache_insert.
 - cache_import   copy an existing cache in verbatim (migration)
 - vault_store    fallback vault: record where your original went, or keep a copy
 - vault_read     list or read your vault items
+- cache_job_status  result of a call that answered "working" with a job_id
 - debug_open_webview  open or focus the user's debug window (never opens two)
 - ask_claude     one stateless prompt to Claude (not tied to a cache)
 '@
@@ -1078,7 +1105,7 @@ function Write-TextFile([string]$Path, [string]$Text) {
         [void][System.IO.Directory]::CreateDirectory($dir)
     }
 
-    $tempPath = "$Path.$PID.tmp"
+    $tempPath = "$Path.$PID.$([guid]::NewGuid().ToString('N')).tmp"
     [System.IO.File]::WriteAllText($tempPath, $Text, $script:Utf8)
 
     # Atomic swap, so readers never see a half-written file. Retried while
@@ -1107,19 +1134,25 @@ function Write-JsonFile([string]$Path, $Object) {
 }
 
 # Exclusive lock on one cache file while it is read, edited and rewritten.
-function Lock-CacheFile([string]$Path) {
+# Workers wait for the lock (another edit may be waiting on Claude). The main
+# thread passes 0 seconds: it serves every harness, so it answers "busy" at once.
+function Lock-CacheFile([string]$Path, [int]$WaitSeconds = 180) {
     $dir = [System.IO.Path]::GetDirectoryName($Path)
     if (-not [System.IO.Directory]::Exists($dir)) {
         [void][System.IO.Directory]::CreateDirectory($dir)
     }
 
     $lockPath = "$Path.lock"
-    $deadline = [DateTime]::UtcNow.AddSeconds(180)   # another edit may be waiting on Claude
+    $deadline = [DateTime]::UtcNow.AddSeconds($WaitSeconds)
 
     while ($true) {
         try {
             return [System.IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
         } catch {
+            if ($WaitSeconds -le 0) {
+                throw "busy: another edit of $([System.IO.Path]::GetFileName($Path)) is running. Try again in a moment."
+            }
+
             if ([DateTime]::UtcNow -gt $deadline) {
                 throw "Timed out waiting for another edit of $([System.IO.Path]::GetFileName($Path)) to finish."
             }
@@ -1746,7 +1779,7 @@ function Invoke-CacheImportTool($Arguments) {
     $mode    = [string](Get-ArgValue $Arguments 'mode')
 
     $path = Get-DocPath $caller.Project $caller.Agent $api
-    $lock = Lock-CacheFile $path
+    $lock = Lock-CacheFile $path 0
 
     try {
         $doc = Read-Doc $path
@@ -1895,6 +1928,24 @@ function Invoke-VaultReadTool($Arguments) {
     }))
 }
 
+# cache_job_status: the result of a call that answered "working".
+function Invoke-JobStatusTool($Arguments) {
+    $jobId = [string](Get-ArgValue $Arguments 'job_id')
+    if (-not $script:Jobs.ContainsKey($jobId)) {
+        throw "Unknown job_id '$jobId'. A result is kept until it is read once, and only while this server runs."
+    }
+
+    $job = $script:Jobs[$jobId]
+
+    if (-not $job.Done) {
+        $runningFor = [int]([DateTime]::UtcNow - $job.StartedAt).TotalSeconds
+        return (Out-ToolJson ([pscustomobject][ordered]@{ status = 'working'; job_id = $jobId; tool = $job.Tool; running_for_s = $runningFor; next = 'Call cache_job_status again in a little while.' }))
+    }
+
+    $script:Jobs.Remove($jobId)
+    return @{ Text = $job.Text; IsError = $job.IsError }
+}
+
 function Invoke-OpenWebviewTool {
     $opened = Open-Webview
     return (Out-ToolJson ([pscustomobject][ordered]@{ status = $opened.Status; message = $opened.Message; url = $script:UiUrl }))
@@ -1912,6 +1963,7 @@ function Invoke-CacheTool([string]$Name, $Arguments) {
         'cache_import'       { return (Invoke-CacheImportTool $Arguments) }
         'vault_store'        { return (Invoke-VaultStoreTool $Arguments) }
         'vault_read'         { return (Invoke-VaultReadTool $Arguments) }
+        'cache_job_status'   { return (Invoke-JobStatusTool $Arguments) }
         'debug_open_webview' { return (Invoke-OpenWebviewTool) }
     }
 
@@ -2010,16 +2062,17 @@ function Invoke-McpMessage($Message) {
     }
 }
 
-# Takes one raw JSON-RPC line, returns the raw response line (or $null),
-# and records any tool call in history together with both raw messages.
-function Invoke-RpcLine([string]$Line, [string]$Source) {
+# Takes one raw JSON-RPC line. Returns @{ Json; Entry }: the raw response
+# line (or $null), and the history entry of a Claude call (or $null), which
+# already holds both raw messages.
+function Invoke-RpcLineCore([string]$Line, [string]$Source) {
     $script:CurrentSource = $Source
     $script:PendingEntry  = $null
 
     try {
         $message = ConvertFrom-Json -InputObject $Line
     } catch {
-        return (ConvertTo-JsonLine (New-RpcError $null -32700 'Parse error'))
+        return @{ Json = (ConvertTo-JsonLine (New-RpcError $null -32700 'Parse error')); Entry = $null }
     }
 
     try {
@@ -2039,10 +2092,411 @@ function Invoke-RpcLine([string]$Line, [string]$Source) {
     if ($script:PendingEntry) {
         $script:PendingEntry.rpc_request  = $Line
         $script:PendingEntry.rpc_response = $json
-        Add-HistoryEntry $script:PendingEntry
     }
 
-    return $json
+    return @{ Json = $json; Entry = $script:PendingEntry }
+}
+
+# The same, on the main thread: records the entry in history and returns the line.
+function Invoke-RpcLine([string]$Line, [string]$Source) {
+    $result = Invoke-RpcLineCore $Line $Source
+
+    if ($result.Entry) {
+        Add-HistoryEntry $result.Entry
+    }
+
+    return $result.Json
+}
+
+# ---------------------------------------------------------------------------
+# Sessions: every connection (our own stdio, each pipe, the debug page) is an
+# MCP session of its own, named after the harness that sent its initialize.
+# ---------------------------------------------------------------------------
+function New-Connection([string]$Kind) {
+    return @{ Kind = $Kind; Client = $null; Since = (Get-Date).ToString('o'); Closed = $false }
+}
+
+$script:StdioConnection = New-Connection 'stdio'
+$script:WebConnection   = New-Connection 'web'
+$script:WebConnection.Client = 'debug-view'
+
+# How a connection's calls are labelled: the harness name, else its kind.
+function Get-ConnectionLabel($Connection) {
+    if ($Connection.Client) {
+        return $Connection.Client
+    }
+
+    return $Connection.Kind
+}
+
+# Remembers the harness from an initialize request ("claude-code 2.1.0").
+function Set-ConnectionClient($Connection, $Message) {
+    $clientInfo = $null
+    if ($Message.params) {
+        $clientInfo = $Message.params.clientInfo
+    }
+
+    $name = 'unknown client'
+    if ($clientInfo -and $clientInfo.name) {
+        $name = [string]$clientInfo.name
+        if ($clientInfo.version) {
+            $name += " $($clientInfo.version)"
+        }
+    }
+
+    $Connection.Client = $name
+    Write-Log "$name connected ($($Connection.Kind))"
+}
+
+# Sends one response line back on the connection it belongs to.
+function Send-ConnectionLine($Connection, [string]$Json) {
+    if (-not $Json -or $Connection.Closed) {
+        return
+    }
+
+    if ($Connection.Kind -eq 'stdio') {
+        $script:Out.WriteLine($Json)
+        return
+    }
+
+    try {
+        $Connection.Writer.WriteLine($Json)
+        $Connection.Writer.Flush()
+    } catch {
+        $Connection.Closed = $true
+    }
+}
+
+# The open sessions, for the debug page.
+function Get-Sessions {
+    $sessions = New-Object System.Collections.ArrayList
+
+    if ($script:StdinOpen) {
+        [void]$sessions.Add([pscustomobject][ordered]@{ client = (Get-ConnectionLabel $script:StdioConnection); via = 'stdio'; since = $script:StdioConnection.Since })
+    }
+
+    foreach ($connection in $script:PipeClients) {
+        if (-not $connection.Closed) {
+            [void]$sessions.Add([pscustomobject][ordered]@{ client = (Get-ConnectionLabel $connection); via = 'pipe'; since = $connection.Since })
+        }
+    }
+
+    return $sessions.ToArray()
+}
+
+# ---------------------------------------------------------------------------
+# Worker threads for calls that ask Claude
+# ---------------------------------------------------------------------------
+# Every other call is quick and answered on the main thread. These run in a
+# runspace pool, so a slow Claude call never blocks another session or the
+# debug page. A worker gets this script's functions (its own source text) and
+# the settings below, runs the call, and hands back the response line, the
+# history entry and its log lines. Only the main thread writes the history.
+$script:ClaudeTools     = @('ask_claude', 'cache_query', 'cache_insert', 'cache_upsert', 'cache_delete')
+$script:MaxWorkers      = 4
+$script:JobAfterMs      = 45000    # under Codex's 60 s tool timeout
+$script:WorkerPool      = $null
+$script:FunctionSource  = $null
+$script:PendingCalls    = New-Object System.Collections.ArrayList
+$script:Jobs            = @{}      # job id -> @{ Done; Tool; StartedAt; Text; IsError }
+$script:MaxJobs         = 200
+
+$script:WorkerVariableNames = @(
+    'Utf8', 'EnvPath', 'SystemPromptPath', 'ContextDir', 'MaxContextChars', 'SystemContextCache', 'Http', 'MaxLogs',
+    'CacheRoot', 'DefaultProject', 'MaxDocChars', 'MaxRequestChars', 'MaxVaultChars', 'NameRule',
+    'CacheGuide', 'LookupTool', 'EditTool', 'LookupPrompt', 'EditPrompt', 'EditRules', 'AllowedOps',
+    'Tools', 'ServerInstructions', 'Jobs', 'Standalone'
+)
+
+$script:WorkerScript = @'
+param($FunctionSource, $Variables, $Call)
+$ErrorActionPreference = 'Stop'
+Remove-TypeData -TypeName System.Array -ErrorAction SilentlyContinue
+
+foreach ($name in $Variables.Keys) {
+    Set-Variable -Name $name -Value $Variables[$name] -Scope Script
+}
+
+$script:Logs          = New-Object System.Collections.ArrayList
+$script:NextLogId     = 1
+$script:NextId        = $Call.EntryId
+$script:CurrentClient = $Call.Client
+
+. ([scriptblock]::Create($FunctionSource))
+
+$result = Invoke-RpcLineCore $Call.Line $Call.Source
+@{ Json = $result.Json; Entry = $result.Entry; Logs = $script:Logs.ToArray() }
+'@
+
+# The text of every top-level function in this file. A function ends at the
+# first "}" in column 0, so text inside a function (here-strings too) never
+# starts a line with "}".
+function Get-FunctionSource {
+    $source  = [System.IO.File]::ReadAllText($script:ScriptPath, $script:Utf8)
+    $matched = [regex]::Matches($source, '(?ms)^function [\w-]+.*?^\}\r?$')
+
+    return (($matched | ForEach-Object { $_.Value }) -join "`n`n")
+}
+
+function Start-WorkerPool {
+    $script:FunctionSource = Get-FunctionSource
+
+    $sessionState      = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $script:WorkerPool = [runspacefactory]::CreateRunspacePool(1, $script:MaxWorkers, $sessionState, $Host)
+    $script:WorkerPool.Open()
+}
+
+# True for a tools/call of a tool that asks Claude.
+function Test-ClaudeCall($Message) {
+    return ($Message.method -eq 'tools/call' -and $Message.params -and $script:ClaudeTools -contains [string]$Message.params.name)
+}
+
+function Start-WorkerCall([string]$Line, $Message, $Connection, [string]$Source, $WebResponse) {
+    # Settings are re-read on the main thread, so workers start from the current system context.
+    $null = Get-Settings
+
+    $variables = @{}
+    foreach ($name in $script:WorkerVariableNames) {
+        $variables[$name] = (Get-Variable -Name $name -Scope Script).Value
+    }
+
+    $call = @{
+        Line    = $Line
+        Source  = $Source
+        Client  = (Get-ConnectionLabel $Connection)
+        EntryId = $script:NextId
+    }
+    $script:NextId++
+
+    $worker = [powershell]::Create()
+    $worker.RunspacePool = $script:WorkerPool
+    [void]$worker.AddScript($script:WorkerScript).AddArgument($script:FunctionSource).AddArgument($variables).AddArgument($call)
+
+    [void]$script:PendingCalls.Add(@{
+        Worker      = $worker
+        Handle      = $worker.BeginInvoke()
+        Connection  = $Connection
+        RequestId   = $Message.id
+        RequestKey  = [string]$Message.id
+        Tool        = [string]$Message.params.name
+        Line        = $Line
+        StartedAt   = [DateTime]::UtcNow
+        JobId       = $null
+        Cancelled   = $false
+        WebResponse = $WebResponse
+    })
+}
+
+# notifications/cancelled: the client no longer wants the answer.
+function Stop-WorkerCall($Connection, $Message) {
+    if (-not $Message.params) {
+        return
+    }
+
+    $requestKey = [string]$Message.params.requestId
+
+    foreach ($call in $script:PendingCalls) {
+        if ($call.Connection -eq $Connection -and $call.RequestKey -eq $requestKey -and -not $call.Cancelled) {
+            $call.Cancelled = $true
+            try { [void]$call.Worker.BeginStop($null, $null) } catch {}
+            Write-Log "$(Get-ConnectionLabel $Connection) cancelled its $($call.Tool) call"
+        }
+    }
+}
+
+# A connection left: nobody can take its answers, so its calls stop too
+# (otherwise they would keep this server running unseen).
+function Stop-ConnectionCalls($Connection) {
+    if (-not $Connection) {
+        return
+    }
+
+    foreach ($call in $script:PendingCalls) {
+        if ($call.Connection -eq $Connection -and -not $call.Cancelled) {
+            $call.Cancelled = $true
+            try { [void]$call.Worker.BeginStop($null, $null) } catch {}
+            Write-Log "stopped the $($call.Tool) call of $(Get-ConnectionLabel $Connection), which left"
+        }
+    }
+}
+
+# Copies a worker's log lines into the server log, keeping their times.
+function Add-WorkerLogs($Logs) {
+    foreach ($log in @($Logs)) {
+        [void]$script:Logs.Add([pscustomobject][ordered]@{
+            id    = $script:NextLogId
+            time  = $log.time
+            level = $log.level
+            text  = $log.text
+        })
+        $script:NextLogId++
+    }
+
+    while ($script:Logs.Count -gt $script:MaxLogs) {
+        $script:Logs.RemoveAt(0)
+    }
+}
+
+# The text and error flag inside a tools/call response line.
+function Get-ToolResultText([string]$Json) {
+    $response = ConvertFrom-Json -InputObject $Json
+
+    if ($response.error) {
+        return @{ Text = [string]$response.error.message; IsError = $true }
+    }
+
+    $text = (@($response.result.content) | ForEach-Object { [string]$_.text }) -join "`n"
+    return @{ Text = $text; IsError = [bool]$response.result.isError }
+}
+
+function Complete-WorkerCall($Call) {
+    # 1. Collect what the worker handed back.
+    $workerResult = $null
+    try {
+        $output       = $Call.Worker.EndInvoke($Call.Handle)
+        $workerResult = $output | Select-Object -Last 1
+    } catch {
+        if (-not $Call.Cancelled) {
+            Write-Log "worker for $($Call.Tool) failed: $($_.Exception.Message)" 'error'
+        }
+    } finally {
+        $Call.Worker.Dispose()
+    }
+
+    $json = $null
+    if ($workerResult) {
+        Add-WorkerLogs $workerResult.Logs
+        $json = $workerResult.Json
+
+        if ($workerResult.Entry) {
+            Add-HistoryEntry $workerResult.Entry
+        }
+    } else {
+        $json = ConvertTo-JsonLine (New-RpcError $Call.RequestId -32603 "The $($Call.Tool) call failed inside the server. Retry it.")
+    }
+
+    # 2. Deliver it: nowhere if cancelled, to the job if it became one, else to its connection.
+    if ($Call.Cancelled) {
+        return
+    }
+
+    if ($Call.JobId) {
+        $job         = $script:Jobs[$Call.JobId]
+        $toolResult  = Get-ToolResultText $json
+        $job.Text    = $toolResult.Text
+        $job.IsError = $toolResult.IsError
+        $job.Done    = $true
+        return
+    }
+
+    if ($Call.WebResponse) {
+        $entry = $null
+        if ($workerResult) {
+            $entry = $workerResult.Entry
+        }
+
+        try { Send-JsonHttp $Call.WebResponse 200 $entry } catch {}
+        return
+    }
+
+    Send-ConnectionLine $Call.Connection $json
+}
+
+# A call still running after JobAfterMs answers "working" with a job id.
+function Convert-WorkerCallToJob($Call) {
+    $jobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+    $Call.JobId = $jobId
+
+    $script:Jobs[$jobId] = @{ Done = $false; Tool = $Call.Tool; StartedAt = $Call.StartedAt; Text = $null; IsError = $false }
+
+    # Drop the oldest results nobody came back for.
+    if ($script:Jobs.Count -gt $script:MaxJobs) {
+        $oldest = $script:Jobs.Keys | Where-Object { $script:Jobs[$_].Done } | Sort-Object { $script:Jobs[$_].StartedAt } | Select-Object -First 1
+        if ($oldest) {
+            $script:Jobs.Remove($oldest)
+        }
+    }
+
+    $working = [pscustomobject][ordered]@{
+        status = 'working'
+        job_id = $jobId
+        tool   = $Call.Tool
+        next   = 'Still running. Call cache_job_status with this job_id in a little while to get the result.'
+    }
+
+    $json = ConvertTo-JsonLine (New-ToolResult $Call.RequestId (ConvertTo-Json -InputObject $working -Depth 5) $false)
+    Send-ConnectionLine $Call.Connection $json
+    Write-Log "$($Call.Tool) from $(Get-ConnectionLabel $Call.Connection) is taking long; answered with $jobId"
+}
+
+# Calls someone still waits for. Stopped ones don't count: a worker blocked
+# inside a Claude request may take a while to notice, and must not keep the
+# server running after everyone left.
+function Get-LiveCallCount {
+    return @($script:PendingCalls | Where-Object { -not $_.Cancelled }).Count
+}
+
+# Called every main-loop turn.
+function Update-WorkerCalls {
+    foreach ($call in @($script:PendingCalls)) {
+        if ($call.Handle.IsCompleted) {
+            [void]$script:PendingCalls.Remove($call)
+            Complete-WorkerCall $call
+            continue
+        }
+
+        $waitedMs = ([DateTime]::UtcNow - $call.StartedAt).TotalMilliseconds
+        if (-not $call.JobId -and -not $call.WebResponse -and -not $call.Cancelled -and $waitedMs -ge $script:JobAfterMs) {
+            Convert-WorkerCallToJob $call
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Handling one incoming line, from any connection
+# ---------------------------------------------------------------------------
+function Submit-RpcLine([string]$Line, $Connection, $WebResponse) {
+    $source = 'mcp'
+    if ($Connection.Kind -eq 'web') {
+        $source = 'web'
+    }
+
+    $message = $null
+    try {
+        $message = ConvertFrom-Json -InputObject $Line
+    } catch {}
+
+    $script:CurrentClient = Get-ConnectionLabel $Connection
+
+    if ($message) {
+        if ($message.method -eq 'initialize') {
+            Set-ConnectionClient $Connection $message
+            $script:CurrentClient = Get-ConnectionLabel $Connection
+        }
+
+        if ($message.method -eq 'notifications/cancelled') {
+            Stop-WorkerCall $Connection $message
+            return
+        }
+
+        if ($message.method -eq 'tools/call') {
+            Complete-Startup
+        }
+
+        if ((Test-ClaudeCall $message) -and $script:WorkerPool) {
+            Start-WorkerCall $Line $message $Connection $source $WebResponse
+            return
+        }
+    }
+
+    $json = Invoke-RpcLine $Line $source
+
+    if ($WebResponse) {
+        Send-JsonHttp $WebResponse 200 $script:PendingEntry
+        return
+    }
+
+    Send-ConnectionLine $Connection $json
 }
 
 # ---------------------------------------------------------------------------
@@ -2127,6 +2581,8 @@ function Stop-DebugUi([string]$Why) {
     $script:UiByeAt     = $null
 
     Write-Log "debug page closed ($Why); port $port released"
+
+    Stop-ConnectionCalls $script:WebConnection
 }
 
 # Called once per main-loop turn, after any page request was handled.
@@ -2180,7 +2636,6 @@ function Update-DebugUiLifetime([int]$WaitedMs) {
 # inherit our stdout.
 $script:WebviewProfile    = $null
 $script:LastWebviewLaunch = $null
-$script:Watchdogs         = @{}    # one per profile folder (the port can change between opens)
 
 function Get-WebviewBase {
     $base = $env:LOCALAPPDATA
@@ -2253,27 +2708,235 @@ function Test-OwnWindowOpen {
     return $false
 }
 
-# A hidden process that waits for this server to exit (any way: client
-# disconnect, Ctrl+C, console closed, crash) and then closes our window.
-function Start-WebviewWatchdog {
-    if ($script:Watchdogs.ContainsKey($script:WebviewProfile)) {
+# --- The window opens maximized ---
+# --start-maximized is only a request (Edge may restore a remembered size). So
+# once the window exists, Windows is told to maximize it (ShowWindow with
+# SW_MAXIMIZE) and IsZoomed confirms it. The main loop keeps at it for up to
+# 30 seconds after the launch, until the window has stayed maximized.
+$script:MaximizeWatch = $null
+
+function Initialize-WindowApi {
+    if ('ApiCacheWindows' -as [type]) {
+        return $true
+    }
+
+    try {
+        Add-Type -TypeDefinition @'
+    using System;
+    using System.Collections.Generic;
+    using System.Runtime.InteropServices;
+
+    public static class ApiCacheWindows {
+        delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+        [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int cmd);
+        [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
+
+        // Visible, titled, unowned top-level windows of these processes.
+        public static IntPtr[] Find(int[] pids) {
+            var found = new List<IntPtr>();
+
+            EnumWindows((h, l) => {
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+
+                if (Array.IndexOf(pids, (int)pid) >= 0 && IsWindowVisible(h) && GetWindow(h, 4) == IntPtr.Zero && GetWindowTextLength(h) > 0) {
+                    found.Add(h);
+                }
+
+                return true;
+            }, IntPtr.Zero);
+
+            return found.ToArray();
+        }
+
+        [StructLayout(LayoutKind.Sequential)] struct BasicLimit {
+            public long PerProcessUserTimeLimit; public long PerJobUserTimeLimit; public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize; public UIntPtr MaximumWorkingSetSize; public uint ActiveProcessLimit;
+            public UIntPtr Affinity; public uint PriorityClass; public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)] struct IoCounters {
+            public ulong ReadOperationCount; public ulong WriteOperationCount; public ulong OtherOperationCount;
+            public ulong ReadTransferCount; public ulong WriteTransferCount; public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)] struct ExtendedLimit {
+            public BasicLimit Basic; public IoCounters Io; public UIntPtr ProcessMemoryLimit; public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed; public UIntPtr PeakJobMemoryUsed;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+        [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref ExtendedLimit info, uint size);
+        [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+        [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+
+        // A job that ends all its processes when its last handle closes, which
+        // happens when this server ends, however it ends.
+        public static IntPtr CreateKillOnCloseJob() {
+            IntPtr job = CreateJobObject(IntPtr.Zero, null);
+            if (job == IntPtr.Zero) {
+                throw new InvalidOperationException("CreateJobObject failed: " + Marshal.GetLastWin32Error());
+            }
+
+            var info = new ExtendedLimit();
+            info.Basic.LimitFlags = 0x2000;   // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+
+            if (!SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(typeof(ExtendedLimit)))) {
+                throw new InvalidOperationException("SetInformationJobObject failed: " + Marshal.GetLastWin32Error());
+            }
+
+            return job;
+        }
+
+        public static bool AddToJob(IntPtr job, int pid) {
+            IntPtr process = OpenProcess(0x0101, false, (uint)pid);   // PROCESS_SET_QUOTA | PROCESS_TERMINATE
+            if (process == IntPtr.Zero) {
+                return false;
+            }
+
+            try {
+                return AssignProcessToJobObject(job, process);
+            } finally {
+                CloseHandle(process);
+            }
+        }
+
+        // SW_MAXIMIZE is 3. True once Windows reports the window maximized.
+        public static bool Maximize(IntPtr h) {
+            if (!IsZoomed(h)) {
+                ShowWindow(h, 3);
+            }
+
+            return IsZoomed(h);
+        }
+    }
+'@
+        return $true
+    } catch {
+        Write-Log "could not load the window functions, so the window is not maximized or tied to this server: $($_.Exception.Message)" 'warn'
+        return $false
+    }
+}
+
+function Start-WindowMaximize($EdgeProcess) {
+    if (-not (Initialize-WindowApi)) {
+        return
+    }
+
+    $processIds = @()
+    if ($EdgeProcess) {
+        $processIds += $EdgeProcess.Id
+    }
+
+    $now = [DateTime]::UtcNow
+    $script:MaximizeWatch = @{
+        ProcessIds  = $processIds
+        Until       = $now.AddSeconds(30)
+        ZoomedSince = $null
+        NextLookup  = $now
+        NextTry     = $now
+    }
+}
+
+# Called every main-loop turn; does nothing unless a launch is being watched.
+function Update-WindowMaximize {
+    $watch = $script:MaximizeWatch
+    if (-not $watch) {
+        return
+    }
+
+    $now = [DateTime]::UtcNow
+    if ($now -gt $watch.Until) {
+        $script:MaximizeWatch = $null
+        Write-Log 'the debug window could not be confirmed maximized (no window found, or it kept being restored)' 'warn'
+        return
+    }
+
+    if ($now -lt $watch.NextTry) {
+        return
+    }
+    $watch.NextTry = $now.AddMilliseconds(250)
+
+    # The launched process can hand the window to another Edge process of our profile, so look those up now and then.
+    if ($now -ge $watch.NextLookup) {
+        $watch.NextLookup = $now.AddSeconds(2)
+
+        $ownIds = @(Get-OwnWebviewProcesses | ForEach-Object { [int]$_.ProcessId })
+        Add-WindowToJob $ownIds
+
+        foreach ($process in @(Get-OwnWebviewProcesses)) {
+            if ($process.CommandLine -notmatch '--type=' -and $watch.ProcessIds -notcontains [int]$process.ProcessId) {
+                $watch.ProcessIds += [int]$process.ProcessId
+            }
+        }
+    }
+
+    $windows = @()
+    try { $windows = @([ApiCacheWindows]::Find([int[]]$watch.ProcessIds)) } catch {}
+
+    if (-not $windows.Count) {
+        $watch.ZoomedSince = $null
+        return
+    }
+
+    $allZoomed = $true
+    foreach ($window in $windows) {
+        if (-not [ApiCacheWindows]::Maximize($window)) {
+            $allZoomed = $false
+        }
+    }
+
+    if (-not $allZoomed) {
+        $watch.ZoomedSince = $null
+        return
+    }
+
+    # Edge can restore its remembered size just after showing the window, so it must stay maximized for a moment.
+    if (-not $watch.ZoomedSince) {
+        $watch.ZoomedSince = $now
+        return
+    }
+
+    if (($now - $watch.ZoomedSince).TotalMilliseconds -ge 1500) {
+        $script:MaximizeWatch = $null
+        Write-Log 'debug window maximized'
+    }
+}
+
+# Our Edge window lives in a job object that this server holds open, with
+# "kill on job close": however this server ends (client quit, crash, kill),
+# Windows closes the job and ends the window's processes. No helper process.
+$script:WindowJob    = [IntPtr]::Zero
+$script:JobbedIds    = @{}
+
+function Add-WindowToJob([int[]]$ProcessIds) {
+    if (-not $ProcessIds -or -not (Initialize-WindowApi)) {
         return
     }
 
     try {
-        $profileDir = $script:WebviewProfile.Replace("'", "''")
-        $command = "Wait-Process -Id $PID -ErrorAction SilentlyContinue; " +
-                   "Get-CimInstance Win32_Process -Filter `"Name = 'msedge.exe'`" | " +
-                   "Where-Object { `$_.CommandLine -and (`$_.CommandLine.Contains('$profileDir`"') -or `$_.CommandLine.Contains('$profileDir\')) } | " +
-                   "ForEach-Object { Stop-Process -Id `$_.ProcessId -Force -ErrorAction SilentlyContinue }"
-        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($command))
+        if ($script:WindowJob -eq [IntPtr]::Zero) {
+            $script:WindowJob = [ApiCacheWindows]::CreateKillOnCloseJob()
+        }
 
-        Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
-            '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+        foreach ($id in $ProcessIds) {
+            if ($script:JobbedIds.ContainsKey($id)) {
+                continue
+            }
 
-        $script:Watchdogs[$script:WebviewProfile] = $true
+            if ([ApiCacheWindows]::AddToJob($script:WindowJob, $id)) {
+                $script:JobbedIds[$id] = $true
+            }
+        }
     } catch {
-        Write-Log "could not start the window watchdog: $($_.Exception.Message)" 'warn'
+        Write-Log "could not tie the window to this server: $($_.Exception.Message)" 'warn'
     }
 }
 
@@ -2325,10 +2988,10 @@ function Open-Webview {
 
     # 4. Open it: an Edge app window, else the default browser.
     try {
-        Start-Process -FilePath 'msedge.exe' -ArgumentList @(
+        $edge = Start-Process -FilePath 'msedge.exe' -PassThru -ArgumentList @(
             "--app=$($script:UiUrl)", "--user-data-dir=`"$($script:WebviewProfile)`"",
             '--no-first-run', '--no-default-browser-check', '--hide-crash-restore-bubble',
-            '--window-size=640,860')
+            '--disable-background-mode', '--start-maximized')
     } catch {
         try {
             Start-Process $script:UiUrl
@@ -2344,7 +3007,10 @@ function Open-Webview {
 
     $script:WebviewMode       = 'edge'
     $script:LastWebviewLaunch = [DateTime]::UtcNow
-    Start-WebviewWatchdog
+    if ($edge) {
+        Add-WindowToJob @($edge.Id)
+    }
+    Start-WindowMaximize $edge
 
     return @{ Status = 'opened'; Message = "Opened the debug window.$note" }
 }
@@ -2382,7 +3048,7 @@ function Send-HistoryHttp($Request, $Response) {
         $systemChars = $settings.SystemPrompt.Length
     }
 
-    Send-JsonHttp $Response 200 @{ model = $settings.Model; systemChars = $systemChars; systemFiles = $settings.SystemFiles; entries = $entries; logs = $logs }
+    Send-JsonHttp $Response 200 @{ model = $settings.Model; systemChars = $systemChars; systemFiles = $settings.SystemFiles; entries = $entries; logs = $logs; sessions = @(Get-Sessions) }
 }
 
 # POST /api/ask: sends the page's prompt as a real tools/call message, so the
@@ -2402,8 +3068,8 @@ function Send-AskHttp($Request, $Response) {
         params  = @{ name = 'ask_claude'; arguments = @{ prompt = $prompt } }
     }
 
-    $null = Invoke-RpcLine (ConvertTo-JsonLine $rpcMessage) 'web'
-    Send-JsonHttp $Response 200 $script:PendingEntry
+    # The answer is sent when the call is done.
+    Submit-RpcLine (ConvertTo-JsonLine $rpcMessage) $script:WebConnection $Response
 }
 
 function Invoke-HttpRequest($Context) {
@@ -2537,13 +3203,13 @@ function Update-Pipes {
             $writer         = New-Object System.IO.StreamWriter($stream, $script:Utf8)
             $writer.NewLine = "`n"
 
-            [void]$script:PipeClients.Add(@{
-                Stream   = $stream
-                Reader   = (New-Object System.IO.StreamReader($stream, $script:Utf8))
-                Writer   = $writer
-                ReadTask = $null
-                Closed   = $false
-            })
+            $connection          = New-Connection 'pipe'
+            $connection.Stream   = $stream
+            $connection.Reader   = New-Object System.IO.StreamReader($stream, $script:Utf8)
+            $connection.Writer   = $writer
+            $connection.ReadTask = $null
+
+            [void]$script:PipeClients.Add($connection)
 
             Write-Log "another MCP client joined through the pipe ($($script:PipeClients.Count) connected)"
         }
@@ -2556,7 +3222,8 @@ function Update-Pipes {
         if ($client.Closed) {
             try { $client.Stream.Dispose() } catch {}
             [void]$script:PipeClients.Remove($client)
-            Write-Log 'a piped MCP client left'
+            Stop-ConnectionCalls $client
+            Write-Log "$(Get-ConnectionLabel $client) left (pipe)"
             continue
         }
 
@@ -2582,15 +3249,7 @@ function Update-Pipes {
         }
 
         if (-not [string]::IsNullOrWhiteSpace($readTask.Result)) {
-            $json = Invoke-RpcLine $readTask.Result 'mcp'
-            if ($json) {
-                try {
-                    $client.Writer.WriteLine($json)
-                    $client.Writer.Flush()
-                } catch {
-                    $client.Closed = $true
-                }
-            }
+            Submit-RpcLine $readTask.Result $client $null
         }
     }
 }
@@ -2613,11 +3272,33 @@ function Get-RpcLineId([string]$Line, [switch]$RequestOnly) {
     return @{ Id = $message.id }
 }
 
+# Rule: settings come from the install folder's .env, which the primary reads.
+# A forwarding copy whose harness passes a different value in its environment
+# says so on stderr (names only, never values).
+function Test-ForwarderSettings {
+    $fileValues = Import-DotEnv $script:EnvPath
+    $names      = @('ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'CLAUDE_MODEL', 'CLAUDE_MAX_TOKENS', 'CLAUDE_CACHE_TTL', 'MCP_UI_PORT', 'MCP_UI_OPEN')
+
+    foreach ($name in $names) {
+        $envValue = [Environment]::GetEnvironmentVariable($name)
+        if ($envValue -and $envValue -ne $fileValues[$name]) {
+            [Console]::Error.WriteLine("[api-cache-mcp] $name from this client's environment is ignored: this copy forwards to the running api-cache server, which uses the settings in $($script:EnvPath)")
+        }
+    }
+}
+
+# The harness's initialize request, kept so a forwarding copy can introduce
+# its client again to a new primary after a takeover.
+$script:InitializeLine = $null
+
 # A forwarding copy: stdin <-> pipe until the primary goes away. Returns
 # 'exit' (our client left), 'promote' (we hold the lock now) or 'standalone'
 # (the primary holds the lock but can't be reached).
 function Invoke-ProxyMode {
+    Test-ForwarderSettings
+
     $failedConnects = 0
+    $replayId       = $null
 
     while ($true) {
         # 1. Connect to the primary. If it can't be reached, try to become it.
@@ -2645,6 +3326,18 @@ function Invoke-ProxyMode {
         $pipeWriter.NewLine   = "`n"
         $pipeWriter.AutoFlush = $true
 
+        # After a takeover, introduce our client to the new primary; its answer is dropped.
+        if ($script:InitializeLine) {
+            try {
+                $replay    = ConvertFrom-Json -InputObject $script:InitializeLine
+                $replayId  = 'replay-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+                $replay.id = $replayId
+
+                $pipeWriter.WriteLine((ConvertTo-JsonLine $replay))
+                $pipeWriter.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+            } catch {}
+        }
+
         # 2. Forward lines both ways, remembering which requests are unanswered.
         $pipeTask   = $pipeReader.ReadLineAsync()
         $pendingIds = @{}
@@ -2667,6 +3360,14 @@ function Invoke-ProxyMode {
                 $script:StdinTask = $script:In.ReadLineAsync()
 
                 if (-not [string]::IsNullOrWhiteSpace($line)) {
+                    if (-not $script:InitializeLine -and $line.Contains('"initialize"')) {
+                        try {
+                            if ((ConvertFrom-Json -InputObject $line).method -eq 'initialize') {
+                                $script:InitializeLine = $line
+                            }
+                        } catch {}
+                    }
+
                     $requestId = Get-RpcLineId $line -RequestOnly
                     if ($requestId) {
                         $pendingIds[[string]$requestId.Id] = $requestId.Id
@@ -2687,14 +3388,17 @@ function Invoke-ProxyMode {
                 }
 
                 $responseLine = $pipeTask.Result
+                $pipeTask     = $pipeReader.ReadLineAsync()
 
                 $responseId = Get-RpcLineId $responseLine
+                if ($responseId -and $replayId -and [string]$responseId.Id -eq $replayId) {
+                    continue   # the answer to our replayed initialize
+                }
                 if ($responseId) {
                     $pendingIds.Remove([string]$responseId.Id)
                 }
 
                 $script:Out.WriteLine($responseLine)
-                $pipeTask = $pipeReader.ReadLineAsync()
             }
         }
 
@@ -2714,6 +3418,39 @@ function Invoke-ProxyMode {
             Start-Sleep -Milliseconds (200 + (Get-Random -Maximum 300))
         }
     }
+}
+
+# A newer mcp-server.ps1 on disk (a new delivery). A server whose own client
+# has left steps down so a forwarding copy takes over with the new code;
+# otherwise an old build could keep answering every harness unseen. A server
+# whose own client is still here can't hand its stdio over, so it only says so.
+$script:NextBuildCheck  = [DateTime]::UtcNow
+$script:NewBuildLogged  = $false
+
+function Test-StepDownForNewBuild {
+    $now = [DateTime]::UtcNow
+    if ($now -lt $script:NextBuildCheck) {
+        return $false
+    }
+    $script:NextBuildCheck = $now.AddSeconds(5)
+
+    $stamp = $script:ScriptStamp
+    try { $stamp = [System.IO.File]::GetLastWriteTimeUtc($script:ScriptPath) } catch {}
+    if ($stamp -eq $script:ScriptStamp) {
+        return $false
+    }
+
+    if (-not $script:StdinOpen -and -not (Get-LiveCallCount)) {
+        Write-Log 'a newer build is on disk and the client that started this server has left, so it stops; a connected harness takes over with the new build'
+        return $true
+    }
+
+    if (-not $script:NewBuildLogged) {
+        $script:NewBuildLogged = $true
+        Write-Log "a newer build is on disk; it loads once $(Get-ConnectionLabel $script:StdioConnection) restarts this server" 'warn'
+    }
+
+    return $false
 }
 
 # ---------------------------------------------------------------------------
@@ -2742,55 +3479,81 @@ if (-not $script:Standalone) {
     Start-PipeServer   # first thing, so waiting copies connect at once
 }
 
-Import-History
-
-# Only the primary rearranges cache folders.
-if (-not $script:Standalone) {
+# After a takeover, our own client's session is the one it started with.
+if ($script:InitializeLine) {
     try {
-        Move-FlatCacheFolders
-        Invoke-ProjectMap
+        Set-ConnectionClient $script:StdioConnection (ConvertFrom-Json -InputObject $script:InitializeLine)
+    } catch {}
+}
+
+# The slow part of starting: history, folder moves, workers, the window. It
+# runs after the first turn of the main loop, so initialize is answered at
+# once, or before the first tool call, whichever comes first.
+$script:StartupDone = $false
+
+function Complete-Startup {
+    if ($script:StartupDone) {
+        return
+    }
+    $script:StartupDone = $true
+
+    Import-History
+
+    # Only the primary rearranges cache folders.
+    if (-not $script:Standalone) {
+        try {
+            Move-FlatCacheFolders
+            Invoke-ProjectMap
+        } catch {
+            Write-Log "could not move cache folders into projects: $($_.Exception.Message)" 'error'
+        }
+    }
+
+    try {
+        Start-WorkerPool
     } catch {
-        Write-Log "could not move cache folders into projects: $($_.Exception.Message)" 'error'
-    }
-}
-
-$startupSettings = Get-Settings
-
-$keyState = 'found'
-$keyLevel = 'info'
-if (-not $startupSettings.ApiKey) {
-    $keyState = 'missing'
-    $keyLevel = 'warn'
-}
-
-Write-Log "started (PowerShell $($PSVersionTable.PSVersion)), model $($startupSettings.Model), API key $keyState, prompt caching on ($($startupSettings.CacheTtl) TTL), $($script:History.Count) history entries" $keyLevel
-
-if ($script:Standalone) {
-    Write-Log 'running on its own: the primary api-cache server could not be reached' 'warn'
-} elseif ($startupSettings.UiOpen) {
-    # The debug page (and its port) only exists while its window is open.
-    $opened = Open-Webview
-
-    $openLevel = 'info'
-    if ($opened.Status -notin @('opened', 'already_open', 'starting')) {
-        $openLevel = 'warn'
+        Write-Log "worker threads unavailable, calls run one at a time: $($_.Exception.Message)" 'error'
     }
 
-    Write-Log $opened.Message $openLevel
-} else {
-    Write-Log 'debug window not opened at startup (MCP_UI_OPEN=false); debug_open_webview opens it'
+    $startupSettings = Get-Settings
+
+    $keyState = 'found'
+    $keyLevel = 'info'
+    if (-not $startupSettings.ApiKey) {
+        $keyState = 'missing'
+        $keyLevel = 'warn'
+    }
+
+    Write-Log "started (PowerShell $($PSVersionTable.PSVersion)), model $($startupSettings.Model), API key $keyState, prompt caching on ($($startupSettings.CacheTtl) TTL), $($script:History.Count) history entries" $keyLevel
+
+    if ($script:Standalone) {
+        Write-Log 'running on its own: the primary api-cache server could not be reached' 'warn'
+    } elseif ($startupSettings.UiOpen) {
+        # The debug page (and its port) only exists while its window is open.
+        $opened = Open-Webview
+
+        $openLevel = 'info'
+        if ($opened.Status -notin @('opened', 'already_open', 'starting')) {
+            $openLevel = 'warn'
+        }
+
+        Write-Log $opened.Message $openLevel
+    } else {
+        Write-Log 'debug window not opened at startup (MCP_UI_OPEN=false); debug_open_webview opens it'
+    }
 }
 
 # ---------------------------------------------------------------------------
 # Main loop: wait on stdin, the pipe and the HTTP listener at once, one thread.
-# A Claude call blocks the others while it runs, so calls from several
-# clients are answered one after another.
+# Calls that ask Claude run in workers, so the loop stays free for the other
+# sessions; it checks on them every turn.
 # The listener comes and goes with the window, so it is checked every turn.
 # The primary keeps running after its own client leaves, while other clients
 # are connected through the pipe or the debug window is open.
 # ---------------------------------------------------------------------------
-$waitClock = New-Object System.Diagnostics.Stopwatch
-$stdinOpen = $true
+$waitClock        = New-Object System.Diagnostics.Stopwatch
+$script:StdinOpen = $true
+$script:ExitCode  = 1   # 0 once the loop ends normally
 
 try {
     while ($true) {
@@ -2800,23 +3563,29 @@ try {
         }
 
         $tasks = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
-        if ($stdinOpen) { $tasks.Add($script:StdinTask) }
+        if ($script:StdinOpen) { $tasks.Add($script:StdinTask) }
         if ($script:ContextTask) { $tasks.Add($script:ContextTask) }
         if ($script:PipeAccept) { $tasks.Add($script:PipeAccept) }
         foreach ($client in $script:PipeClients) {
             if ($client.ReadTask) { $tasks.Add($client.ReadTask) }
         }
 
+        # Short waits while workers run or the window is being maximized.
+        $waitLimitMs = 1000
+        if ($script:PendingCalls.Count -or -not $script:StartupDone -or $script:MaximizeWatch) {
+            $waitLimitMs = 100
+        }
+
         $waitClock.Restart()
         if ($tasks.Count) {
-            [void][System.Threading.Tasks.Task]::WaitAny($tasks.ToArray(), 1000)
+            [void][System.Threading.Tasks.Task]::WaitAny($tasks.ToArray(), $waitLimitMs)
         } else {
-            Start-Sleep -Milliseconds 1000
+            Start-Sleep -Milliseconds $waitLimitMs
         }
         $waitedMs = [int]$waitClock.ElapsedMilliseconds
 
         # 2. Our own client's line.
-        if ($stdinOpen -and $script:StdinTask.IsCompleted) {
+        if ($script:StdinOpen -and $script:StdinTask.IsCompleted) {
             $line = $null
             if ($script:StdinTask.IsFaulted) {
                 Write-Log 'stdin read failed' 'error'
@@ -2825,16 +3594,14 @@ try {
             }
 
             if ($null -eq $line) {
-                $stdinOpen = $false   # our own client left
+                $script:StdinOpen = $false   # our own client left
+                Stop-ConnectionCalls $script:StdioConnection
                 Write-Log 'the MCP client that started this server disconnected; it keeps serving while other clients are connected or the debug window is open'
             } else {
                 $script:StdinTask = $script:In.ReadLineAsync()
 
                 if (-not [string]::IsNullOrWhiteSpace($line)) {
-                    $json = Invoke-RpcLine $line 'mcp'
-                    if ($json) {
-                        $script:Out.WriteLine($json)
-                    }
+                    Submit-RpcLine $line $script:StdioConnection $null
                 }
             }
         }
@@ -2851,19 +3618,31 @@ try {
             }
         }
 
-        # 4. Piped clients, and the window's lifetime.
+        # 4. Piped clients, finished workers, and the window's lifetime.
         Update-Pipes
+        Update-WorkerCalls
         Update-DebugUiLifetime $waitedMs
+        Update-WindowMaximize
 
-        # Nobody left: stop, which frees the lock and the pipe name for the next primary.
-        if (-not $stdinOpen -and -not $script:PipeClients.Count -and -not $script:Listener) {
+        # 5. The slow part of starting, once the first lines are answered.
+        Complete-Startup
+
+        # A newer build on disk and our own client gone: step down.
+        if (Test-StepDownForNewBuild) {
+            break
+        }
+
+        # Nobody left and nothing running: stop, which frees the lock and the pipe name for the next primary.
+        if (-not $script:StdinOpen -and -not $script:PipeClients.Count -and -not $script:Listener -and -not (Get-LiveCallCount)) {
             break
         }
     }
+
+    $script:ExitCode = 0
 } finally {
     Stop-DebugUi 'server stopping'
 
-    # Fast path for a normal exit; the watchdog covers everything else.
+    # Fast path for a normal exit; the window's job object covers everything else.
     Stop-OwnWebview
 
     foreach ($client in @($script:PipeClients)) {
@@ -2875,4 +3654,11 @@ try {
     if ($script:PrimaryLock) {
         try { $script:PrimaryLock.Dispose() } catch {}
     }
+    if ($script:WorkerPool -and -not $script:PendingCalls.Count) {
+        try { $script:WorkerPool.Dispose() } catch {}
+    }
+
+    # Ends the process even if a stopped worker is still blocked in a request,
+    # so nothing is left running.
+    [Environment]::Exit($script:ExitCode)
 }
