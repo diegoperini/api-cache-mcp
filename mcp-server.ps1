@@ -25,7 +25,11 @@
     in worker threads, so a slow call never blocks another session, and a
     call still running after 45 s answers with a job id for cache_job_status.
 
-  Launch through mcp-server.bat. RULE: stdout is reserved for protocol
+  - Updates load without restarting the harness: when a newer build is in the
+    install folder and nothing is running, the server hands over to it.
+    mcp-launcher.ps1 keeps the harness connected meanwhile.
+
+  Launch through mcp-server.bat, which runs mcp-launcher.ps1. RULE: stdout is reserved for protocol
   messages. Server messages go to the debug page's live log (Write-Log);
   only a fatal crash is written to stderr.
 
@@ -53,7 +57,26 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 $script:ScriptPath     = $PSCommandPath
-$script:ScriptStamp    = [System.IO.File]::GetLastWriteTimeUtc($PSCommandPath)   # to notice a newer build on disk
+$script:HasLauncher    = $env:API_CACHE_LAUNCHER -eq '1'   # mcp-launcher.ps1 started this and can restart it
+$script:PagePath       = [System.IO.Path]::Combine($PSScriptRoot, 'lib', 'webview.html')
+
+# Changes whenever one of the server's files changes.
+function Get-BuildStamp {
+    $parts = foreach ($path in @($script:ScriptPath, $script:PagePath)) {
+        $file = New-Object System.IO.FileInfo $path
+        if ($file.Exists) {
+            "$($file.LastWriteTimeUtc.Ticks):$($file.Length)"
+        } else {
+            'missing'
+        }
+    }
+
+    return ($parts -join '|')
+}
+
+$script:BuildStamp = Get-BuildStamp   # the build this server runs
+$script:BuildTime  = [System.IO.File]::GetLastWriteTimeUtc($script:ScriptPath)
+$script:StartTime  = [DateTime]::UtcNow
 
 # The only thing that ever reaches the terminal: an unhandled, fatal error.
 trap {
@@ -1738,6 +1761,7 @@ function Invoke-CacheGuideTool($Arguments) {
     }
 
     $state = [ordered]@{
+        server        = [ordered]@{ build = $script:BuildTime.ToString('s') + 'Z'; started = $script:StartTime.ToString('s') + 'Z' }
         project       = $project
         caches_by_api = @(Get-ApiOverview $projectDir)
     }
@@ -2041,7 +2065,7 @@ function Invoke-McpMessage($Message) {
 
             return (New-RpcResult $Message.id @{
                 protocolVersion = $protocolVersion
-                capabilities    = @{ tools = @{} }
+                capabilities    = @{ tools = @{ listChanged = $true } }   # sent by the launcher after an update
                 serverInfo      = @{ name = 'api-cache'; version = '0.6.0' }
                 instructions    = $script:ServerInstructions
             })
@@ -2198,7 +2222,7 @@ $script:JobAfterMs      = 45000    # under Codex's 60 s tool timeout
 $script:WorkerPool      = $null
 $script:FunctionSource  = $null
 $script:PendingCalls    = New-Object System.Collections.ArrayList
-$script:Jobs            = @{}      # job id -> @{ Done; Tool; StartedAt; Text; IsError }
+$script:Jobs            = @{}      # job id -> @{ Done; DoneAt; Tool; StartedAt; Text; IsError }
 $script:MaxJobs         = 200
 
 $script:WorkerVariableNames = @(
@@ -2385,6 +2409,7 @@ function Complete-WorkerCall($Call) {
         $toolResult  = Get-ToolResultText $json
         $job.Text    = $toolResult.Text
         $job.IsError = $toolResult.IsError
+        $job.DoneAt  = [DateTime]::UtcNow
         $job.Done    = $true
         return
     }
@@ -2407,7 +2432,7 @@ function Convert-WorkerCallToJob($Call) {
     $jobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
     $Call.JobId = $jobId
 
-    $script:Jobs[$jobId] = @{ Done = $false; Tool = $Call.Tool; StartedAt = $Call.StartedAt; Text = $null; IsError = $false }
+    $script:Jobs[$jobId] = @{ Done = $false; DoneAt = $null; Tool = $Call.Tool; StartedAt = $Call.StartedAt; Text = $null; IsError = $false }
 
     # Drop the oldest results nobody came back for.
     if ($script:Jobs.Count -gt $script:MaxJobs) {
@@ -2503,9 +2528,8 @@ function Submit-RpcLine([string]$Line, $Connection, $WebResponse) {
 # Debug page (localhost only). The page is lib\webview.html; the server puts a
 # per-launch token into it, which every API request must send back.
 # ---------------------------------------------------------------------------
-$script:UiHtmlPath   = [System.IO.Path]::Combine($PSScriptRoot, 'lib', 'webview.html')
 $script:UiToken      = [guid]::NewGuid().ToString('N')
-$script:UiHtml       = [System.IO.File]::ReadAllText($script:UiHtmlPath, $script:Utf8).Replace('__TOKEN__', $script:UiToken)
+$script:UiTemplate   = [System.IO.File]::ReadAllText($script:PagePath, $script:Utf8)
 $script:WebCallCount = 0
 
 # --- Debug page lifetime: the port is held only while the window is open ---
@@ -2514,9 +2538,11 @@ $script:WebCallCount = 0
 # and other api-cache instances. A closed window is noticed by:
 #   1. the page's goodbye beacon (pagehide), after a short grace for reloads;
 #   2. Edge mode: our window's Edge processes are gone;
-#   3. backstop: no request from the page for UiIdleLimitMs of waiting time.
-#      Chromium slows timers in hidden pages to about one per minute, so the
-#      limit stays well above that.
+#   3. backstop, default-browser mode only: no request from the page for
+#      UiIdleLimitMs of waiting time. Chromium slows timers in hidden pages to
+#      about one per minute, so the limit stays well above that. In Edge mode a
+#      quiet page is no sign of a closed window: Edge can freeze a hidden page,
+#      and the PC can sleep.
 # Idle time only counts while the main loop is waiting, so a long Claude call
 # (which blocks the loop and the page's polls) never looks like a closed window.
 $script:Listener        = $null
@@ -2595,7 +2621,8 @@ function Update-DebugUiLifetime([int]$WaitedMs) {
         $script:UiPageSeen = $false
         $script:UiIdleMs   = 0
     } else {
-        $script:UiIdleMs += $WaitedMs
+        # One turn waits 1 s at most; anything beyond that was the PC sleeping.
+        $script:UiIdleMs += [Math]::Min($WaitedMs, 2000)
     }
 
     $now = [DateTime]::UtcNow
@@ -2610,8 +2637,8 @@ function Update-DebugUiLifetime([int]$WaitedMs) {
         return
     }
 
-    # 2. Backstop: the page went quiet.
-    if ($script:UiIdleMs -ge $script:UiIdleLimitMs) {
+    # 2. Backstop for a browser tab, which can't be looked up: the page went quiet.
+    if ($script:WebviewMode -ne 'edge' -and $script:UiIdleMs -ge $script:UiIdleLimitMs) {
         Stop-DebugUi "no request from the page for $([int]($script:UiIdleLimitMs / 1000)) s"
         return
     }
@@ -2656,14 +2683,20 @@ function Test-ProfileMatch([string]$CommandLine, [string]$ProfileDir) {
             $CommandLine.IndexOf($ProfileDir + '\', [StringComparison]::OrdinalIgnoreCase) -ge 0)
 }
 
-# Every Edge process started for any api-cache debug window.
+# Every Edge process started for any api-cache debug window. An empty answer
+# only means "none" if WebviewLookupFailed is false.
+$script:WebviewLookupFailed = $false
+
 function Get-WebviewProcesses {
     $marker = Join-Path (Get-WebviewBase) 'webview-'
+    $script:WebviewLookupFailed = $false
 
     try {
         Get-CimInstance Win32_Process -Filter "Name = 'msedge.exe'" -ErrorAction Stop |
             Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($marker, [StringComparison]::OrdinalIgnoreCase) -ge 0 }
-    } catch {}
+    } catch {
+        $script:WebviewLookupFailed = $true
+    }
 }
 
 function Get-OwnWebviewProcesses {
@@ -2693,7 +2726,8 @@ function Test-HasWindow($Process) {
     }
 }
 
-# True while one of our window's Edge processes still shows a window.
+# True while one of our window's Edge processes still shows a window, and when
+# Windows could not list the processes (the next check asks again).
 function Test-OwnWindowOpen {
     if (-not $script:WebviewProfile) {
         return $false
@@ -2705,7 +2739,7 @@ function Test-OwnWindowOpen {
         }
     }
 
-    return $false
+    return $script:WebviewLookupFailed
 }
 
 # --- The window opens maximized ---
@@ -2793,6 +2827,12 @@ function Initialize-WindowApi {
             }
 
             return job;
+        }
+
+        // Lets the job's processes live on after its handle closes.
+        public static bool ReleaseJob(IntPtr job) {
+            var info = new ExtendedLimit();
+            return SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(typeof(ExtendedLimit)));
         }
 
         public static bool AddToJob(IntPtr job, int pid) {
@@ -3048,11 +3088,57 @@ function Send-HistoryHttp($Request, $Response) {
         $systemChars = $settings.SystemPrompt.Length
     }
 
-    Send-JsonHttp $Response 200 @{ model = $settings.Model; systemChars = $systemChars; systemFiles = $settings.SystemFiles; entries = $entries; logs = $logs; sessions = @(Get-Sessions) }
+    Send-JsonHttp $Response 200 @{ build = $script:BuildStamp; model = $settings.Model; systemChars = $systemChars; systemFiles = $settings.SystemFiles; entries = $entries; logs = $logs; sessions = @(Get-Sessions) }
 }
 
 # POST /api/ask: sends the page's prompt as a real tools/call message, so the
 # page exercises the same MCP path as a client.
+# The tree of the cache browser: project -> agent -> caches, sorted by name.
+function Get-CacheTree {
+    $projects = foreach ($project in @(@($script:DefaultProject) + @(Get-SubDirNames $script:CacheRoot))) {
+        $agents = foreach ($agent in @(Get-SubDirNames (Join-Path $script:CacheRoot $project))) {
+            $caches = foreach ($api in @(Get-DocApis $project $agent)) {
+                $file = New-Object System.IO.FileInfo (Get-DocPath $project $agent $api)
+                [pscustomobject][ordered]@{ name = $api; bytes = $file.Length; modified = $file.LastWriteTimeUtc.ToString('o') }
+            }
+
+            if ($caches) {
+                [pscustomobject][ordered]@{ name = $agent; caches = @($caches) }
+            }
+        }
+
+        if ($agents) {
+            [pscustomobject][ordered]@{ name = $project; isDefault = ($project -eq $script:DefaultProject); agents = @($agents) }
+        }
+    }
+
+    return @{ projects = @($projects | Where-Object { $_ }) }
+}
+
+# One cache document, as plain text. Read-only: the page never changes a cache.
+function Send-CacheHttp($Request, $Response) {
+    try {
+        $project = $Request.QueryString['project']
+        if ($project -ne $script:DefaultProject) {
+            $project = ConvertTo-CacheName $project 'project'
+        }
+
+        $agent = ConvertTo-CacheName $Request.QueryString['agent'] 'agent'
+        $api   = ConvertTo-CacheName $Request.QueryString['api'] 'api'
+    } catch {
+        Send-Http $Response 400 'text/plain; charset=utf-8' $_.Exception.Message
+        return
+    }
+
+    $path = Get-DocPath $project $agent $api
+    if (-not [System.IO.File]::Exists($path)) {
+        Send-Http $Response 404 'text/plain' 'No such cache'
+        return
+    }
+
+    Send-Http $Response 200 'text/plain; charset=utf-8' (Read-Doc $path)
+}
+
 function Send-AskHttp($Request, $Response) {
     $reader = New-Object System.IO.StreamReader($Request.InputStream, $script:Utf8)
     $body   = $reader.ReadToEnd()
@@ -3090,7 +3176,7 @@ function Invoke-HttpRequest($Context) {
             $script:UiPageSeen = $true
             $script:UiByeAt    = $null
 
-            Send-Http $response 200 'text/html; charset=utf-8' $script:UiHtml
+            Send-Http $response 200 'text/html; charset=utf-8' $script:UiTemplate.Replace('__TOKEN__', $script:UiToken).Replace('__BUILD__', $script:BuildStamp)
             return
         }
 
@@ -3117,6 +3203,16 @@ function Invoke-HttpRequest($Context) {
 
             if ($method -eq 'GET' -and $path -eq '/api/history') {
                 Send-HistoryHttp $request $response
+                return
+            }
+
+            if ($method -eq 'GET' -and $path -eq '/api/caches') {
+                Send-JsonHttp $response 200 (Get-CacheTree)
+                return
+            }
+
+            if ($method -eq 'GET' -and $path -eq '/api/cache') {
+                Send-CacheHttp $request $response
                 return
             }
 
@@ -3404,7 +3500,18 @@ function Invoke-ProxyMode {
 
         try { $pipe.Dispose() } catch {}
 
-        # 3. The primary is gone: fail what it never answered, then take over or reconnect.
+        # 3. The primary is gone. If it left for a newer build, load that one too; the
+        # launcher sends unanswered requests again, which is safe: it was idle when it left.
+        if ($script:HasLauncher -and (Get-BuildStamp) -ne $script:BuildStamp) {
+            for ($attempt = 0; $attempt -lt 12; $attempt++) {
+                if (Test-NewBuild) {
+                    return 'update'
+                }
+                Start-Sleep -Milliseconds 500
+            }
+        }
+
+        # Otherwise fail what it never answered, then take over or reconnect.
         foreach ($key in @($pendingIds.Keys)) {
             $failure = New-RpcError $pendingIds[$key] -32603 'The api-cache server that handled this call stopped. Retry the call.'
             $script:Out.WriteLine((ConvertTo-JsonLine $failure))
@@ -3420,37 +3527,187 @@ function Invoke-ProxyMode {
     }
 }
 
-# A newer mcp-server.ps1 on disk (a new delivery). A server whose own client
-# has left steps down so a forwarding copy takes over with the new code;
-# otherwise an old build could keep answering every harness unseen. A server
-# whose own client is still here can't hand its stdio over, so it only says so.
+# ---------------------------------------------------------------------------
+# Updates without restarting the harness
+# ---------------------------------------------------------------------------
+# A newer build in the install folder is picked up by the primary once nothing
+# is running: it hands its debug window over and ends, and its launcher starts
+# the new build. Forwarding copies follow when they lose the primary. Without
+# a launcher, a server whose own client is still here can't hand its stdio
+# over, so it only says that a newer build is waiting.
 $script:NextBuildCheck  = [DateTime]::UtcNow
-$script:NewBuildLogged  = $false
+$script:SeenStamp       = $script:BuildStamp   # the files as of the last check
+$script:RejectedStamp   = $null                # a build that doesn't parse
+$script:UpdateNote      = ''                   # what the log last said about the waiting build
+$script:HandingOver     = $false
+$script:JobKeepMinutes  = 10
 
-function Test-StepDownForNewBuild {
+# True once a newer build is complete: its files stayed the same for a whole check, and the script parses.
+function Test-NewBuild {
     $now = [DateTime]::UtcNow
     if ($now -lt $script:NextBuildCheck) {
         return $false
     }
-    $script:NextBuildCheck = $now.AddSeconds(5)
+    $script:NextBuildCheck = $now.AddSeconds(2)
 
-    $stamp = $script:ScriptStamp
-    try { $stamp = [System.IO.File]::GetLastWriteTimeUtc($script:ScriptPath) } catch {}
-    if ($stamp -eq $script:ScriptStamp) {
+    try {
+        $stamp = Get-BuildStamp
+    } catch {
         return $false
     }
 
-    if (-not $script:StdinOpen -and -not (Get-LiveCallCount)) {
-        Write-Log 'a newer build is on disk and the client that started this server has left, so it stops; a connected harness takes over with the new build'
+    $isStable         = $stamp -eq $script:SeenStamp
+    $script:SeenStamp = $stamp
+    if ($stamp -eq $script:BuildStamp -or $stamp -eq $script:RejectedStamp -or -not $isStable) {
+        return $false
+    }
+
+    $tokens      = $null
+    $parseErrors = $null
+    try {
+        [void][System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$tokens, [ref]$parseErrors)
+    } catch {
+        return $false   # still being written, or missing
+    }
+
+    if ($parseErrors.Count -or -not [System.IO.File]::Exists($script:PagePath)) {
+        $script:RejectedStamp = $stamp
+        Write-Log 'the newer build on disk is broken or incomplete, so this one keeps running until the files change again' 'error'
+        return $false
+    }
+
+    return $true
+}
+
+function Write-UpdateNote([string]$Text) {
+    if ($Text -ne $script:UpdateNote) {
+        $script:UpdateNote = $Text
+        Write-Log $Text
+    }
+}
+
+# True when the primary should end now so the newer build can take over.
+function Test-StepDownForNewBuild {
+    if (-not (Test-NewBuild)) {
+        return $false
+    }
+
+    # Only the window is left: no harness could start the new build, so it waits for one.
+    if (-not $script:StdinOpen -and -not $script:PipeClients.Count) {
+        return $false
+    }
+
+    if ($script:StdinOpen -and -not $script:HasLauncher) {
+        Write-UpdateNote "a newer build is on disk; it loads once $(Get-ConnectionLabel $script:StdioConnection) restarts this server"
+        return $false
+    }
+
+    # Running calls and results nobody has read yet only exist in this process.
+    $keepSince  = [DateTime]::UtcNow.AddMinutes(-$script:JobKeepMinutes)
+    $unreadJobs = @($script:Jobs.Values | Where-Object { $_.Done -and $_.DoneAt -gt $keepSince })
+    if ((Get-LiveCallCount) -or $unreadJobs.Count) {
+        Write-UpdateNote 'a newer build is on disk; it loads once the running calls are done and their results are read'
+        return $false
+    }
+
+    # A line that just arrived is answered first.
+    if ($script:StdinOpen -and $script:StdinTask.IsCompleted) {
+        return $false
+    }
+    foreach ($client in $script:PipeClients) {
+        if ($client.ReadTask -and $client.ReadTask.IsCompleted) {
+            return $false
+        }
+    }
+
+    Write-Log 'a newer build is on disk; handing over to it'
+    return $true
+}
+
+# Tells the launcher to start the new build, and ends this process.
+function Exit-ForRestart {
+    try { $script:Out.WriteLine('{"launcher":"restart"}') } catch {}
+    [Environment]::Exit(0)
+}
+
+function Get-HandoverPath {
+    return (Join-Path (Get-WebviewBase) "handover-$($script:PipeName).json")
+}
+
+# Leaves a note for the next primary: is the debug window open, and where.
+function Save-Handover {
+    $note = [ordered]@{
+        time       = [DateTime]::UtcNow.ToString('o')
+        windowOpen = [bool]$script:Listener
+        port       = 0
+        token      = $script:UiToken
+        mode       = $script:WebviewMode
+    }
+    if ($script:Listener) {
+        $note.port = ([uri]$script:UiUrl).Port
+    }
+
+    try {
+        [void][System.IO.Directory]::CreateDirectory((Get-WebviewBase))
+        [System.IO.File]::WriteAllText((Get-HandoverPath), (ConvertTo-JsonLine $note), $script:Utf8)
+
+        # The window outlives this process; the next primary ties it to itself.
+        if ($script:WindowJob -ne [IntPtr]::Zero) {
+            [void][ApiCacheWindows]::ReleaseJob($script:WindowJob)
+        }
+
         return $true
+    } catch {
+        Write-Log "could not hand the debug window over: $($_.Exception.Message)" 'warn'
+        return $false
+    }
+}
+
+# After an update: takes the open window over, on the same port and token, so
+# its page reconnects and reloads itself. Returns $false if there was no
+# update, or the window could not be taken over; it then opens as usual.
+function Resume-DebugWindow {
+    $path = Get-HandoverPath
+    if (-not [System.IO.File]::Exists($path)) {
+        return $false
     }
 
-    if (-not $script:NewBuildLogged) {
-        $script:NewBuildLogged = $true
-        Write-Log "a newer build is on disk; it loads once $(Get-ConnectionLabel $script:StdioConnection) restarts this server" 'warn'
-    }
+    try {
+        $note = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($path, $script:Utf8))
+        [System.IO.File]::Delete($path)
 
-    return $false
+        $savedAt = [DateTime]::Parse([string]$note.time, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+        if (([DateTime]::UtcNow - $savedAt.ToUniversalTime()).TotalSeconds -gt 60) {
+            return $false
+        }
+
+        if (-not $note.windowOpen) {
+            Write-Log 'updated; the debug window was closed, so it stays closed'
+            return $true
+        }
+
+        $script:UiToken = [string]$note.token
+        if (-not (Start-DebugUi ([int]$note.port)) -or ([uri]$script:UiUrl).Port -ne [int]$note.port) {
+            return $false
+        }
+
+        $script:WebviewProfile = Join-Path (Get-WebviewBase) "webview-$($note.port)"
+        $script:WebviewMode    = [string]$note.mode
+
+        if ($script:WebviewMode -eq 'edge') {
+            if (-not (Test-OwnWindowOpen)) {
+                return $false
+            }
+
+            Add-WindowToJob @(Get-OwnWebviewProcesses | ForEach-Object { [int]$_.ProcessId })
+        }
+
+        Write-Log 'updated; the debug window stayed open'
+        return $true
+    } catch {
+        Write-Log "could not take the debug window over: $($_.Exception.Message)" 'warn'
+        return $false
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -3464,6 +3721,10 @@ if (-not (Request-PrimaryLock)) {
 
     if ($proxyOutcome -eq 'exit') {
         exit 0
+    }
+
+    if ($proxyOutcome -eq 'update') {
+        Exit-ForRestart
     }
 
     if ($proxyOutcome -eq 'standalone') {
@@ -3528,6 +3789,8 @@ function Complete-Startup {
 
     if ($script:Standalone) {
         Write-Log 'running on its own: the primary api-cache server could not be reached' 'warn'
+    } elseif (Resume-DebugWindow) {
+        # It was handed over by the build before this one.
     } elseif ($startupSettings.UiOpen) {
         # The debug page (and its port) only exists while its window is open.
         $opened = Open-Webview
@@ -3554,6 +3817,8 @@ function Complete-Startup {
 $waitClock        = New-Object System.Diagnostics.Stopwatch
 $script:StdinOpen = $true
 $script:ExitCode  = 1   # 0 once the loop ends normally
+
+$script:RestartWanted = $false
 
 try {
     while ($true) {
@@ -3627,8 +3892,12 @@ try {
         # 5. The slow part of starting, once the first lines are answered.
         Complete-Startup
 
-        # A newer build on disk and our own client gone: step down.
+        # A newer build on disk and nothing running: hand over to it.
         if (Test-StepDownForNewBuild) {
+            if (-not $script:Standalone) {
+                $script:HandingOver = Save-Handover
+            }
+            $script:RestartWanted = $true
             break
         }
 
@@ -3643,7 +3912,9 @@ try {
     Stop-DebugUi 'server stopping'
 
     # Fast path for a normal exit; the window's job object covers everything else.
-    Stop-OwnWebview
+    if (-not $script:HandingOver) {
+        Stop-OwnWebview
+    }
 
     foreach ($client in @($script:PipeClients)) {
         try { $client.Stream.Dispose() } catch {}
@@ -3656,6 +3927,10 @@ try {
     }
     if ($script:WorkerPool -and -not $script:PendingCalls.Count) {
         try { $script:WorkerPool.Dispose() } catch {}
+    }
+
+    if ($script:RestartWanted -and $script:HasLauncher -and $script:StdinOpen) {
+        Exit-ForRestart
     }
 
     # Ends the process even if a stopped worker is still blocked in a request,

@@ -2,7 +2,8 @@
 <!--
   api-cache debug page. The server (mcp-server.ps1) serves this file on
   http://localhost:<port>/ while the debug window is open, after replacing
-  __TOKEN__ with a per-launch token that every /api/ request must send.
+  __TOKEN__ with a per-launch token that every /api/ request must send, and
+  __BUILD__ with the build it runs, so the page reloads itself after an update.
 -->
 <html lang="en">
 <head>
@@ -26,6 +27,14 @@
     --ok: #2f8a4c;
     --bad: #b8402a;
     --code-bg: #f1efea;
+
+    /* Highlighting in the cache browser. */
+    --hl-heading: #a3461f;
+    --hl-keyword: #7a3e9d;
+    --hl-string: #2b7340;
+    --hl-number: #8a5a00;
+    --hl-code: #1f6184;
+    --hl-comment: #75726b;
   }
 
   @media (prefers-color-scheme: dark) {
@@ -44,6 +53,13 @@
       --ok: #5cc27d;
       --bad: #e8735a;
       --code-bg: #1f1e1b;
+
+      --hl-heading: #f0956e;
+      --hl-keyword: #cda0ea;
+      --hl-string: #8fd0a0;
+      --hl-number: #e3bb6b;
+      --hl-code: #85c5e8;
+      --hl-comment: #9d998f;
     }
   }
 
@@ -178,6 +194,7 @@
   }
 
   .bubble {
+    font: 13px/1.55 ui-monospace, "Cascadia Mono", Consolas, monospace;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     padding: 10px 12px;
@@ -234,6 +251,206 @@
   .label {
     margin-top: 8px;
     color: var(--muted);
+  }
+
+  /* Header tabs: the calls or the cache browser. */
+  .tabs {
+    display: flex;
+    gap: 4px;
+  }
+
+  .tabs button {
+    padding: 4px 12px;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--muted);
+  }
+
+  .tabs button[aria-pressed="true"] {
+    background: var(--prompt-bg);
+    color: var(--text);
+  }
+
+  [hidden] {
+    display: none !important;
+  }
+
+  /* Cache browser: the tree on the left, the open cache on the right. */
+  #browser {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    font: 13px/1.55 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+
+  #tree {
+    flex: none;
+    width: 320px;
+    overflow: auto;
+    padding: 10px 8px;
+    background: var(--panel);
+    border-right: 1px solid var(--line);
+  }
+
+  #tree details {
+    margin: 0;
+    font-size: inherit;
+  }
+
+  #tree details details,
+  #tree .leaf {
+    margin-left: 16px;
+  }
+
+  #tree summary,
+  #tree .leaf {
+    padding: 2px 6px;
+    border-radius: 6px;
+    color: var(--text);
+  }
+
+  #tree summary:hover,
+  #tree .leaf:hover {
+    background: var(--code-bg);
+  }
+
+  #tree .project > summary {
+    font-weight: 600;
+  }
+
+  #tree .leaf {
+    display: flex;
+    gap: 8px;
+    width: calc(100% - 16px);
+    background: transparent;
+    font-weight: 400;
+    text-align: left;
+  }
+
+  #tree .leaf .name {
+    flex: 1;
+    overflow-wrap: anywhere;
+  }
+
+  #tree .leaf[aria-current="true"] {
+    background: var(--accent);
+    color: var(--accent-text);
+  }
+
+  .size {
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .leaf[aria-current="true"] .size {
+    color: inherit;
+  }
+
+  #viewer {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  #docbar {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 14px;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  #docpath {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  #docinfo {
+    flex: 1;
+    color: var(--muted);
+  }
+
+  #docbar button {
+    padding: 3px 12px;
+    border-radius: 8px;
+    background: var(--prompt-bg);
+    color: var(--text);
+    font-weight: 400;
+  }
+
+  #docscroll {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    background: var(--code-bg);
+  }
+
+  /* Blocks of lines, so a long cache only lays out what is on screen. */
+  .block {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 2000px;
+  }
+
+  .line {
+    display: flex;
+    min-height: 1.55em;
+  }
+
+  .line::before {
+    content: attr(data-n);
+    flex: none;
+    width: 6ch;
+    margin-right: 2ch;
+    text-align: right;
+    color: var(--muted);
+  }
+
+  .line > span {
+    flex: 1;
+    min-width: 0;
+    padding-right: 16px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .hl-heading {
+    color: var(--hl-heading);
+    font-weight: 700;
+  }
+
+  .hl-label {
+    color: var(--accent);
+    font-weight: 700;
+  }
+
+  .hl-bold {
+    font-weight: 700;
+  }
+
+  .hl-mark,
+  .hl-comment {
+    color: var(--hl-comment);
+  }
+
+  .hl-keyword {
+    color: var(--hl-keyword);
+  }
+
+  .hl-string,
+  .hl-link {
+    color: var(--hl-string);
+  }
+
+  .hl-number {
+    color: var(--hl-number);
+  }
+
+  .hl-code,
+  .hl-key {
+    color: var(--hl-code);
   }
 
   /* Debug log: three lines tall, always visible, newest line always shown. */
@@ -338,12 +555,31 @@
     header h1 {
       font-size: 14px;
     }
+
+    header {
+      flex-wrap: wrap;
+    }
+
+    #browser {
+      flex-direction: column;
+    }
+
+    #tree {
+      width: auto;
+      max-height: 35%;
+      border-right: 0;
+      border-bottom: 1px solid var(--line);
+    }
   }
 </style>
 </head>
 <body>
 <header>
   <h1>api-cache debugger</h1>
+  <nav class="tabs">
+    <button type="button" id="tab-calls" aria-pressed="true">Calls</button>
+    <button type="button" id="tab-caches" aria-pressed="false">Caches</button>
+  </nav>
   <span class="pill" id="model">model: ?</span>
   <span class="pill" id="sys" title="system-prompt.md + files in context\, sent before every prompt">system: ?</span>
   <span class="pill" id="sessions" title="MCP sessions connected to this server">sessions: ?</span>
@@ -354,6 +590,18 @@
   <main id="log">
     <div class="empty" id="empty">No prompts yet. Send one below, or call <code>ask_claude</code> from your MCP client.</div>
   </main>
+</div>
+
+<div id="browser" hidden>
+  <nav id="tree" aria-label="Caches by project and agent"></nav>
+  <section id="viewer">
+    <div id="docbar" hidden>
+      <span id="docpath"></span>
+      <span id="docinfo"></span>
+      <button type="button" id="copydoc">Copy</button>
+    </div>
+    <div id="docscroll" tabindex="0" aria-label="Cache text"><div class="empty" id="docnote">Pick a cache on the left.</div></div>
+  </section>
 </div>
 
 <div class="dock">
@@ -369,6 +617,7 @@
 
 <script>
 const TOKEN = "__TOKEN__";
+const BUILD = "__BUILD__";
 
 const scroller     = document.getElementById('scroller');
 const historyList  = document.getElementById('log');
@@ -381,11 +630,12 @@ const logLines     = document.getElementById('loglines');
 let lastEntryId = 0;
 let lastLogId   = 0;
 let polling     = false;
+let lastAnswer  = Date.now();   // when the server last answered a poll
 
 // --- Helpers ---
 
 // Calls the server's API with the page's token. Throws on an HTTP error.
-async function callApi(path, options = {}) {
+async function fetchApi(path, options = {}) {
   options.headers = Object.assign({ 'X-Debug-Token': TOKEN }, options.headers || {});
 
   const response = await fetch(path, options);
@@ -395,7 +645,11 @@ async function callApi(path, options = {}) {
     throw error;
   }
 
-  return response.json();
+  return response;
+}
+
+async function callApi(path, options) {
+  return (await fetchApi(path, options)).json();
 }
 
 function makeElement(tag, className, text) {
@@ -403,17 +657,6 @@ function makeElement(tag, className, text) {
   if (className) element.className = className;
   if (text != null) element.textContent = text;
   return element;
-}
-
-// Indented JSON, or the raw text if it isn't JSON.
-function formatJson(raw) {
-  if (!raw) return '(none)';
-
-  try {
-    return JSON.stringify(JSON.parse(raw), null, 2);
-  } catch {
-    return raw;
-  }
 }
 
 function isNearBottom() {
@@ -473,7 +716,7 @@ function renderEntry(entry) {
     meta.append(makeElement('span', null, 'cache ' + (entry.cache_read_tokens || 0) + ' read / ' + (entry.cache_write_tokens || 0) + ' written'));
   }
 
-  article.append(meta, makeElement('div', 'bubble prompt', entry.prompt || '(empty)'));
+  article.append(meta, makeHighlighted('div', 'bubble prompt', entry.prompt || '(empty)'));
 
   // The reply, or the error.
   if (entry.error) {
@@ -481,14 +724,16 @@ function renderEntry(entry) {
   } else {
     let text = entry.response || '';
     if (entry.stop_reason === 'max_tokens') text += '\n\n[cut off at the max_tokens limit]';
-    article.append(makeElement('div', 'bubble reply', text));
+    article.append(makeHighlighted('div', 'bubble reply', text));
   }
 
-  // The raw JSON-RPC messages, folded.
+  // The raw JSON-RPC messages, folded, and only built when they are opened.
   const details = makeElement('details');
   details.append(makeElement('summary', null, 'Raw JSON-RPC'));
-  details.append(makeElement('div', 'label', 'Request'), makeElement('pre', null, formatJson(entry.rpc_request)));
-  details.append(makeElement('div', 'label', 'Response'), makeElement('pre', null, formatJson(entry.rpc_response)));
+  details.addEventListener('toggle', () => {
+    details.append(makeElement('div', 'label', 'Request'), makeHighlighted('pre', null, entry.rpc_request || '(none)'));
+    details.append(makeElement('div', 'label', 'Response'), makeHighlighted('pre', null, entry.rpc_response || '(none)'));
+  }, { once: true });
   article.append(details);
 
   return article;
@@ -545,6 +790,12 @@ async function poll() {
   try {
     const data = await callApi('/api/history?since=' + lastEntryId + '&logSince=' + lastLogId);
 
+    lastAnswer = Date.now();
+    if (data.build && data.build !== BUILD) {
+      reloadPage();
+      return;
+    }
+
     setStatus(true, data.model);
     document.getElementById('sys').textContent = describeSystemContext(data.systemChars, data.systemFiles);
     showSessions(data.sessions || []);
@@ -554,9 +805,10 @@ async function poll() {
   } catch (error) {
     // 403 = another server instance now owns this port (it opened its own window).
     // No answer = the page was released or the server stopped.
-    const why = error.status === 403
-      ? 'another server owns this port - use its window'
-      : 'page closed - ask an agent to call debug_open_webview';
+    // An update takes a few seconds, so give it time first.
+    let why = 'page closed - ask an agent to call debug_open_webview';
+    if (Date.now() - lastAnswer < 20000) why = 'reconnecting...';
+    if (error.status === 403) why = 'another server owns this port - use its window';
     setStatus(false, null, why);
   } finally {
     polling = false;
@@ -578,7 +830,7 @@ form.addEventListener('submit', async (event) => {
   const pending = makeElement('article', 'entry');
   pending.append(
     makeElement('div', 'meta', 'sending...'),
-    makeElement('div', 'bubble prompt', prompt),
+    makeHighlighted('div', 'bubble prompt', prompt),
     makeElement('div', 'bubble reply waiting', 'Waiting for Claude...'));
 
   historyList.append(pending);
@@ -617,6 +869,338 @@ promptInput.addEventListener('keydown', (event) => {
   }
 });
 
+// --- Highlighting: one line of Markdown or code becomes a row of spans ---
+
+const KEYWORDS = new Set(('abstract and as async await auto begin bool break case catch char class const continue def default ' +
+  'delete do double elif else elseif end enum except explicit export extends extern false final finally float for foreach from ' +
+  'function if implements import in include inline int interface is lambda let local long namespace new nil none not null ' +
+  'nullptr operator or override param pass private process protected public raise return self short signed sizeof static ' +
+  'string struct super switch template then this throw true try typedef typename union unsigned using var virtual void ' +
+  'volatile while with yield').split(' '));
+
+// Languages by how their comments start; every other language gets both // and #.
+const SLASH_LANGUAGES = /^(c|cc|cpp|c\+\+|cs|csharp|h|hpp|java|js|jsx|javascript|ts|tsx|typescript|json|jsonc|json5|go|rust|rs|swift|kotlin|css|scss|glsl|hlsl|usf|ush|php)$/;
+const HASH_LANGUAGES  = /^(py|python|sh|bash|shell|zsh|console|ps1|powershell|pwsh|yaml|yml|toml|ini|ruby|rb|perl|r|make|makefile|cmake|dockerfile)$/;
+const DASH_LANGUAGES  = /^(lua|sql|haskell|hs)$/;
+
+const STRING_OR_NUMBER = String.raw`(?<string>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(?<number>\b(?:0x[\da-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?)\w*\b)|(?<word>[A-Za-z_][\w-]*)`;
+
+function codePattern(language) {
+  let comment = String.raw`\/\/.*|\/\*.*?(?:\*\/|$)|(?<=^|\s)#.*`;
+  if (SLASH_LANGUAGES.test(language)) comment = String.raw`\/\/.*|\/\*.*?(?:\*\/|$)`;
+  if (HASH_LANGUAGES.test(language))  comment = String.raw`(?<=^|\s)#.*`;
+  if (DASH_LANGUAGES.test(language))  comment = String.raw`--.*`;
+
+  // JSON keys look different from its string values.
+  if (/^json/.test(language)) comment += String.raw`)|(?<key>"(?:[^"\\]|\\.)*"(?=\s*:)`;
+
+  return new RegExp(`(?<comment>${comment})|${STRING_OR_NUMBER}`, 'gi');
+}
+
+const MARKDOWN_PATTERN = /(?<code>(`+)(?:(?!\2).)+?\2)|(?<bold>\*\*[^*\s](?:[^*]*[^*\s])?\*\*)|(?<link>\[[^\]]*\]\([^)\s]*\)|https?:\/\/[^\s<>)\]]*[^\s<>)\].,;:])/g;
+
+// Appends the line, with every named match of the pattern in a colored span.
+function appendMatches(target, line, pattern, classOf) {
+  let end = 0;
+
+  for (const match of line.matchAll(pattern)) {
+    const kind      = Object.keys(match.groups).find((name) => match.groups[name] !== undefined);
+    const className = classOf(kind, match[0]);
+    if (!className) continue;
+
+    target.append(line.slice(end, match.index), makeElement('span', className, match[0]));
+    end = match.index + match[0].length;
+  }
+
+  target.append(line.slice(end));
+}
+
+function appendCode(target, line, state) {
+  // Inside a /* comment */ that started on an earlier line.
+  if (state.inComment) {
+    const close = line.indexOf('*/');
+    const stop  = close < 0 ? line.length : close + 2;
+
+    target.append(makeElement('span', 'hl-comment', line.slice(0, stop)));
+    state.inComment = close < 0;
+    line = line.slice(stop);
+  }
+
+  appendMatches(target, line, state.pattern, (kind, text) => {
+    if (kind === 'word') return KEYWORDS.has(text.toLowerCase()) ? 'hl-keyword' : null;
+    if (kind === 'comment' && text.startsWith('/*') && !text.endsWith('*/')) state.inComment = true;
+    return 'hl-' + kind;
+  });
+}
+
+function appendMarkdown(target, line) {
+  if (/^ {0,3}#{1,6}\s/.test(line)) {
+    target.append(makeElement('span', 'hl-heading', line));
+    return;
+  }
+
+  if (/^ {0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
+    target.append(makeElement('span', 'hl-mark', line));
+    return;
+  }
+
+  // List bullets, numbers and quote marks.
+  const marker = line.match(/^\s*(?:[-*+]|\d+[.)]|>)\s/);
+  if (marker) {
+    target.append(makeElement('span', 'hl-keyword', marker[0]));
+    line = line.slice(marker[0].length);
+  }
+
+  appendMatches(target, line, MARKDOWN_PATTERN, (kind) => 'hl-' + kind);
+}
+
+// Returns a function that appends lines to an element, one call per line. It
+// remembers open ``` blocks. With a language, every line is code in it.
+function makeHighlighter(language) {
+  let fence = language ? { mark: null, pattern: codePattern(language), inComment: false } : null;
+
+  return (target, line) => {
+    const fenceLine = language ? null : line.match(/^\s*(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/);
+
+    if (fence && fenceLine && !fenceLine[2] && fenceLine[1].startsWith(fence.mark)) {
+      target.append(makeElement('span', 'hl-mark', line));
+      fence = null;
+    } else if (fence) {
+      appendCode(target, line, fence);
+    } else if (fenceLine) {
+      target.append(makeElement('span', 'hl-mark', line));
+      fence = { mark: fenceLine[1], pattern: codePattern(fenceLine[2].toLowerCase()), inComment: false };
+    } else {
+      appendMarkdown(target, line);
+    }
+  };
+}
+
+// The whole document as numbered lines, in blocks of 100.
+function renderDocument(text) {
+  const result     = document.createDocumentFragment();
+  const appendLine = makeHighlighter();
+  let block = null;
+
+  text.replace(/\n$/, '').split('\n').forEach((line, index) => {
+    if (index % 100 === 0) {
+      block = makeElement('div', 'block');
+      result.append(block);
+    }
+
+    const row     = makeElement('div', 'line');
+    const content = makeElement('span');
+    row.dataset.n = index + 1;
+    row.append(content);
+    block.append(row);
+
+    appendLine(content, line);
+  });
+
+  return result;
+}
+
+// Indented JSON, or null if the text isn't a JSON object or array.
+function formatJson(text) {
+  if (!/^\s*[{[]/.test(text)) return null;
+
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return null;
+  }
+}
+
+// A request, answer or JSON-RPC message of the calls page: JSON or Markdown.
+// The labels that the server puts in front stand out: [project / agent / api],
+// status:, decision:, guess: and the edits' [insert], [replace]...
+function makeHighlighted(tag, className, text) {
+  const element = makeElement(tag, className);
+  const json    = formatJson(text);
+
+  let appendLine = makeHighlighter(json ? 'json' : null);
+
+  (json || text).split('\n').forEach((line, index) => {
+    if (index) element.append('\n');
+
+    const label = json ? null : line.match(index ? /^(?:\[(?:insert|replace|delete)\]|guess:)(?= )/ : /^(?:\[[^\]]+\]|status:|decision:)(?= )/);
+    if (label) {
+      element.append(makeElement('span', 'hl-label', label[0]));
+      line       = line.slice(label[0].length);
+      appendLine = makeHighlighter();   // a ``` left open by the text before ends here
+    }
+
+    appendLine(element, line);
+  });
+
+  return element;
+}
+
+// --- Cache browser: project > agent > cache ---
+
+const browserView = document.getElementById('browser');
+const tree        = document.getElementById('tree');
+const docBar      = document.getElementById('docbar');
+const docScroll   = document.getElementById('docscroll');
+const copyButton  = document.getElementById('copydoc');
+
+const foldedNodes = new Set();   // projects and agents the person folded
+let treeJson      = '';
+let openCache     = null;        // { project, agent, api, modified, text }
+
+function formatSize(bytes) {
+  return bytes < 1024 ? bytes + ' B' : (bytes / 1024).toFixed(1) + ' KB';
+}
+
+function isOpenCache(project, agent, api) {
+  return openCache && openCache.project === project && openCache.agent === agent && openCache.api === api;
+}
+
+function makeFolder(className, label, key) {
+  const folder = makeElement('details', className);
+  folder.open = !foldedNodes.has(key);
+  folder.append(makeElement('summary', null, label));
+
+  folder.addEventListener('toggle', () => {
+    if (folder.open) foldedNodes.delete(key);
+    else foldedNodes.add(key);
+  });
+
+  return folder;
+}
+
+function makeLeaf(project, agent, cache) {
+  const leaf = makeElement('button', 'leaf');
+  leaf.type = 'button';
+  leaf.dataset.key = [project, agent, cache.name].join('/');
+  leaf.append(makeElement('span', 'name', cache.name), makeElement('span', 'size', formatSize(cache.bytes)));
+  leaf.setAttribute('aria-current', String(Boolean(isOpenCache(project, agent, cache.name))));
+
+  leaf.addEventListener('click', () => showCache(project, agent, cache));
+  return leaf;
+}
+
+function renderTree(projects) {
+  const focusedKey = document.activeElement?.dataset?.key;
+  const scrollTop  = tree.scrollTop;
+  tree.replaceChildren();
+
+  if (!projects.length) tree.append(makeElement('div', 'empty', 'No caches yet.'));
+
+  for (const project of projects) {
+    const projectFolder = makeFolder('project', project.isDefault ? '(no project)' : project.name, project.name);
+
+    for (const agent of project.agents) {
+      const agentFolder = makeFolder('agent', agent.name, project.name + '/' + agent.name);
+      agentFolder.append(...agent.caches.map((cache) => makeLeaf(project.name, agent.name, cache)));
+      projectFolder.append(agentFolder);
+    }
+
+    tree.append(projectFolder);
+  }
+
+  tree.scrollTop = scrollTop;
+  if (focusedKey) [...tree.querySelectorAll('.leaf')].find((leaf) => leaf.dataset.key === focusedKey)?.focus();
+}
+
+function showDocumentNote(text) {
+  docScroll.replaceChildren(makeElement('div', 'empty', text));
+}
+
+async function showCache(project, agent, cache) {
+  const isReload  = isOpenCache(project, agent, cache.name);
+  const scrollTop = isReload ? docScroll.scrollTop : 0;
+  const wanted    = { project, agent, api: cache.name, modified: cache.modified, text: null };
+  openCache = wanted;
+
+  for (const leaf of tree.querySelectorAll('.leaf')) {
+    leaf.setAttribute('aria-current', String(leaf.dataset.key === [project, agent, cache.name].join('/')));
+  }
+
+  try {
+    const response = await fetchApi('/api/cache?' + new URLSearchParams({ project, agent, api: cache.name }));
+    const text     = await response.text();
+    if (openCache !== wanted) return;   // another cache was picked meanwhile
+
+    wanted.text = text;
+    docBar.hidden = false;
+    document.getElementById('docpath').textContent = [project, agent, cache.name + '.md'].join(' / ');
+    document.getElementById('docinfo').textContent = formatSize(cache.bytes) + ', changed ' + new Date(cache.modified).toLocaleString();
+
+    docScroll.replaceChildren(renderDocument(text));
+    docScroll.scrollTop = scrollTop;
+  } catch (error) {
+    if (openCache !== wanted) return;
+
+    wanted.modified = null;   // the next refresh tries again
+    docBar.hidden = true;
+    showDocumentNote('Could not load this cache: ' + error.message);
+  }
+}
+
+// Keeps the tree and the open cache up to date while the browser is shown.
+async function refreshCaches() {
+  if (browserView.hidden) return;
+
+  let projects;
+  try {
+    projects = (await callApi('/api/caches')).projects;
+  } catch {
+    if (!treeJson) tree.replaceChildren(makeElement('div', 'empty', 'Could not load the caches.'));
+    return;   // the header shows the connection status
+  }
+
+  const json = JSON.stringify(projects);
+  if (json !== treeJson) {
+    treeJson = json;
+    renderTree(projects);
+  }
+
+  if (!openCache) return;
+
+  const current = projects.find((project) => project.name === openCache.project)
+    ?.agents.find((agent) => agent.name === openCache.agent)
+    ?.caches.find((cache) => cache.name === openCache.api);
+
+  if (!current) {
+    openCache = null;
+    docBar.hidden = true;
+    showDocumentNote('This cache no longer exists. Pick another one on the left.');
+  } else if (current.modified !== openCache.modified) {
+    showCache(openCache.project, openCache.agent, current);
+  }
+}
+
+function showView(name) {
+  const showCaches = name === 'caches';
+
+  browserView.hidden = !showCaches;
+  scroller.hidden    = showCaches;
+  form.hidden        = showCaches;
+
+  document.getElementById('tab-calls').setAttribute('aria-pressed', String(!showCaches));
+  document.getElementById('tab-caches').setAttribute('aria-pressed', String(showCaches));
+
+  if (showCaches) refreshCaches();
+  else scrollToBottom();
+}
+
+document.getElementById('tab-calls').addEventListener('click', () => showView('calls'));
+document.getElementById('tab-caches').addEventListener('click', () => showView('caches'));
+
+copyButton.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(openCache.text);
+    copyButton.textContent = 'Copied';
+  } catch {
+    copyButton.textContent = 'Copy failed';
+  }
+
+  setTimeout(() => { copyButton.textContent = 'Copy'; }, 1500);
+});
+
+setInterval(refreshCaches, 3000);
+
 // --- Page lifetime ---
 
 // Tell the server the page is going away, so it can release its port.
@@ -626,9 +1210,35 @@ addEventListener('pagehide', () => {
   navigator.sendBeacon('/api/bye?token=' + TOKEN);
 });
 
+// The server was updated: load the new page and come back to the same place.
+function reloadPage() {
+  const place = {
+    view: browserView.hidden ? 'calls' : 'caches',
+    cache: openCache && { project: openCache.project, agent: openCache.agent, api: openCache.api },
+    prompt: promptInput.value,
+  };
+
+  sessionStorage.setItem('place', JSON.stringify(place));
+  location.reload();
+}
+
+function restorePlace() {
+  const saved = sessionStorage.getItem('place');
+  sessionStorage.removeItem('place');
+  if (!saved) return;
+
+  const place = JSON.parse(saved);
+  promptInput.value = place.prompt;
+
+  // Without a known change time, the first refresh loads the cache.
+  if (place.cache) openCache = Object.assign(place.cache, { modified: null, text: null });
+  if (place.view === 'caches') showView('caches');
+}
+
 poll().then(scrollToBottom);
 setInterval(poll, 1000);
 promptInput.focus();
+restorePlace();
 </script>
 </body>
 </html>

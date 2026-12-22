@@ -223,7 +223,10 @@ When the server starts, it opens a maximized Edge app window on
 - the connected sessions, one per harness (the "sessions" pill in the header);
 - a live server log;
 - an input box that sends a test prompt through `ask_claude` (Enter sends,
-  Shift+Enter adds a new line).
+  Shift+Enter adds a new line);
+- a browser for every cache, on the "Caches" tab: a project, agent, cache tree
+  and the chosen cache's text with line numbers and highlighting. It is
+  read-only and follows changes while it is open.
 
 There is only ever one window, and it shows the calls of every connected
 client. Each MCP client starts its own copy of the server (Claude Desktop can
@@ -241,14 +244,32 @@ ask any connected agent to call `debug_open_webview`.
 Nothing is left running unseen:
 
 - When a client leaves, the calls it was still waiting for are stopped.
-- When a newer `mcp-server.ps1` is put in the install folder, a primary
-  whose own client has already left stops within a few seconds, and a
-  connected copy takes over with the new code. A primary whose own client
-  is still connected logs that a newer build is waiting, and loads it when
-  that client restarts it.
 - The window's Edge processes are tied to the server through a Windows job
   object, so they end with it, even after a crash or a forced kill. No
   helper process runs.
+
+### Updating
+
+Copy the new files over the old ones. There is no need to restart Claude or
+any other harness:
+
+- `mcp-server.bat` runs `mcp-launcher.ps1`, which keeps the harness connected
+  and runs the server, `mcp-server.ps1`, as a child process.
+- Within a few seconds, the server notices the new files. Once no call is
+  running and no `cache_job_status` result is waiting to be read (for up to
+  10 minutes), it ends and the launcher starts the new build.
+- Calls sent in between are kept and answered by the new build. An open debug
+  window stays open and reloads itself; a closed one stays closed.
+- Harnesses are told that the tools may have changed. One that ignores this
+  shows new or changed tools only after it is restarted.
+- A new `mcp-server.ps1` with syntax errors is not loaded: the old build
+  keeps running and the server log says so. If a new build fails to start,
+  calls are answered with the reason until the files change again.
+
+Only a change of `mcp-launcher.ps1` or `mcp-server.bat` itself needs a
+restart of the harness.
+
+### The port
 
 The port is only held while the window is open: the primary takes a port
 when the window opens and releases it when the window closes, so a closed
@@ -258,8 +279,11 @@ three ways:
 - the page says goodbye when it closes (after 5 seconds, so a reload keeps
   the port);
 - the Edge window's process no longer has a window (checked every 5 seconds);
-- the page sends no request for 3 minutes (a backstop, for example for a
-  default-browser tab left open after the computer slept).
+- only when the page runs in the default browser instead of Edge: it sends no
+  request for 3 minutes.
+
+An open Edge window keeps its connection, also when it is minimized for a
+long time or the computer sleeps.
 
 Reopening may use a different port. History and the server log are kept in
 memory while the window is closed and show up again when it reopens. With
@@ -270,7 +294,8 @@ memory while the window is closed and show up again when it reopens. With
 
 | Path | What it is |
 | --- | --- |
-| `mcp-server.bat` | Launcher. This is what the MCP client runs. |
+| `mcp-server.bat` | This is what the MCP client runs. It starts `mcp-launcher.ps1`. |
+| `mcp-launcher.ps1` | Keeps the harness connected while the server is updated or restarted. |
 | `mcp-server.ps1` | The server. |
 | `lib\webview.html` | The debug page, served by the server while the debug window is open. |
 | `.env.example` | Settings template. Copy it to `.env`. |
